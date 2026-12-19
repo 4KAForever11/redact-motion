@@ -259,6 +259,15 @@ class Editor(W.QWidget,Jobs):
                 self.launch("install",lambda _:self.status.setText("已安装模型，可开始扫描"),kind=kind)
             return
         options={}
+        if kind=="text":
+            rules={"全部文字":"all","大陆手机":"phone","邮箱":"email","关键词":"literal"}
+            name,ok=W.QInputDialog.getItem(self,"文字扫描","遮挡范围",list(rules),0,False)
+            if not ok:return
+            options["rule"]=rules[name]
+            if options["rule"]=="literal":
+                words,ok=W.QInputDialog.getMultiLineText(self,"匹配文字","关键词（每行一项）")
+                if not ok or not words.strip():return
+                options["words"]=words.splitlines()
         self.launch("analyze",self.detected,m=self.m,kind=kind,options=options)
     def detected(self,ts):
         if not ts:
@@ -448,6 +457,8 @@ class Editor(W.QWidget,Jobs):
         if self.strict.isChecked() and any(t["enabled"] and (t["review"] or t["mode"] in ("blur","mosaic")) for t in self.tracks):
             return self.warn("高隐私导出需要完成复核并使用纯色或合成格纹")
         if not self.strict.isChecked() and not self.ask("弱效果或未复核区域可能泄露信息，仍导出？"):return
+        audio=self.audio.currentData()
+        if audio>=0 and self.m["audio"][audio]["codec"]!="aac" and not self.ask("所选音轨将转为 AAC，继续导出？"):return
         path=W.QFileDialog.getSaveFileName(self,"导出",str(Path(self.m["path"]).with_suffix(".redacted.mp4")),"MP4 (*.mp4)")[0]
         if path:
             rev=self.rev

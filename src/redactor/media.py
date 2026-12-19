@@ -6,6 +6,7 @@ from pathlib import Path
 import av
 import numpy as np
 from .core import render
+from .yuv import paint
 
 def digest(path):
     with open(path,"rb") as f:
@@ -83,6 +84,22 @@ def verify(path,m,audio,progress):
             progress("校验",count,len(m["pts"]))
         if count!=len(m["pts"]):raise ValueError("成片帧数不符")
 
+def audio_check(path,m,i):
+    def payload(c,a):
+        hasher=hashlib.sha256()
+        for p in c.demux(a):
+            if p.size:hasher.update(bytes(p))
+        return hasher.digest()
+    with av.open(m["path"]) as src,av.open(str(path)) as dst:
+        a,b=src.streams.audio[i],dst.streams.audio[0]
+        delay=(a.start_time or 0)*a.time_base-m["pts"][0]*Fraction(*m["timeBase"])
+        if abs((b.start_time or 0)*b.time_base-delay)>.023:
+            raise ValueError("音频相对起点变化，请检查原片或选择静音")
+        if a.codec_context.name=="aac" and payload(src,a)!=payload(dst,b):
+            raise ValueError("音频载荷校验失败")
+    with av.open(str(path)) as c:
+        if not sum(f.samples for f in c.decode(audio=0)):raise ValueError("输出音轨为空")
+
 def export(m,tracks,target,audio=0,progress=lambda *a:None):
     protect(target,m["path"])
     if digest(m["path"])!=m["fingerprint"]:raise ValueError("源视频已改变")
@@ -99,6 +116,10 @@ def export(m,tracks,target,audio=0,progress=lambda *a:None):
             dst.width=m["width"]
             dst.height=m["height"]
             dst.pix_fmt="yuv420p"
+            direct=all(t["mode"] in ("solid","synthetic") or not t["enabled"] for t in tracks)
+            if direct:
+                for attr in ("color_range","color_trc","color_primaries","colorspace"):
+                    setattr(dst.codec_context,attr,getattr(v.codec_context,attr))
             dst.codec_context.max_b_frames=0
             dst.time_base=dst.codec_context.time_base=tb
             streams=[v]
@@ -106,7 +127,13 @@ def export(m,tracks,target,audio=0,progress=lambda *a:None):
             if audio>=0 and src.streams.audio:
                 a=src.streams.audio[audio]
                 streams.append(a)
-                ao=out.add_stream_from_template(a)
+                copy=a.codec_context.name=="aac"
+                if copy:
+                    ao=out.add_stream_from_template(a)
+                else:
+                    ao=out.add_stream("aac",rate=48000)
+                    ao.layout="stereo"
+                    resampler=av.AudioResampler(format="fltp",layout="stereo",rate=48000)
                 ao.metadata.clear()
             durations={p-pts[0]:q-p for p,q in zip(pts,pts[1:]+[pts[-1]+m["tail"]])}
             def mux(packets):
@@ -115,6 +142,11 @@ def export(m,tracks,target,audio=0,progress=lambda *a:None):
                     out.mux(packet)
             for packet in src.demux(streams):
                 if packet.stream==a:
+                    if not copy:
+                        for af in packet.decode():
+                            if af.pts is not None:af.pts-=round(pts[0]*tb/af.time_base)
+                            for x in resampler.resample(af):out.mux(ao.encode(x))
+                        continue
                     if packet.dts is None:continue
                     offset=round(pts[0]*tb/packet.time_base)
                     packet.dts-=offset
@@ -124,16 +156,23 @@ def export(m,tracks,target,audio=0,progress=lambda *a:None):
                     continue
                 for f in packet.decode():
                     if f.pts!=pts[n] or f.is_corrupt:raise ValueError("源视频帧不匹配")
-                    data=render(pixels(f),tracks,n,pts)
-                    vf=av.VideoFrame.from_ndarray(data,format="bgr24")
+                    if direct:vf=paint(f,tracks,n,pts)
+                    else:
+                        data=render(pixels(f),tracks,n,pts)
+                        vf=av.VideoFrame.from_ndarray(data,format="bgr24")
                     vf.pts=f.pts-pts[0]
                     vf.time_base=tb
                     mux(dst.encode(vf))
                     n+=1
                     progress("编码",n,len(pts))
             mux(dst.encode(None))
+            if a and not copy:
+                for x in resampler.resample(None):out.mux(ao.encode(x))
+                out.mux(ao.encode(None))
         if n!=len(pts):raise ValueError("源视频提前结束")
         verify(tmp,m,a is not None,progress)
+        if a is not None:audio_check(tmp,m,audio)
+        progress("完成",n,n)
         protect(target,m["path"])
         os.replace(tmp,target)
     finally:
