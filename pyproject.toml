@@ -1,0 +1,12 @@
+[project]
+name = "redact-motion"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["av","numpy","opencv-python-headless","scipy","PySide6-Essentials","onnxruntime"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+qt_api = "pyside6"
+
+[tool.ruff]
+line-length = 100
