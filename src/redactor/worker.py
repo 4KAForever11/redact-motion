@@ -1,0 +1,49 @@
+import json,os,sys,time,threading
+from .media import index,export
+from .storage import write
+
+def pipe(name,fd,mode):
+    stream=getattr(sys,name)
+    if stream is not None:return stream.buffer
+    import ctypes,msvcrt
+    get=ctypes.windll.kernel32.GetStdHandle
+    get.restype=ctypes.c_void_p
+    return os.fdopen(msvcrt.open_osfhandle(get(fd),os.O_BINARY | (os.O_RDONLY if mode=="rb" else os.O_WRONLY)),mode)
+
+def run():
+    src=pipe("stdin",-10,"rb")
+    dst=pipe("stdout",-11,"wb")
+    job=json.loads(src.readline())
+    stop=threading.Event()
+    def listen():
+        if src.readline():stop.set()
+    threading.Thread(target=listen,daemon=True).start()
+    def send(event,**data):
+        msg=dict(protocolVersion=1,jobId=job["jobId"],revision=job["revision"],event=event,**data)
+        dst.write(json.dumps(msg).encode()+b"\n")
+        dst.flush()
+    last=0
+    def progress(stage,done,total):
+        nonlocal last
+        if stop.is_set():raise InterruptedError
+        if time.monotonic()-last>.12 or done==total:
+            send("progress",stage=stage,doneFrames=done,totalFrames=total)
+            last=time.monotonic()
+    send("started")
+    try:
+        op=job["op"]
+        args=job["args"]
+        if op=="export":result=export(**args,progress=progress)
+        elif op=="index":result=index(**args,progress=progress)
+        elif op=="install":
+            from .detectors import install
+            result=install(**args,progress=progress)
+        else:
+            from .analysis import analyze,propagate
+            result=(analyze if op=="analyze" else propagate)(**args,progress=progress)
+        write(job["output"],result)
+        send("completed")
+    except InterruptedError:send("cancelled")
+    except Exception as e:send("failed",error=str(e)[:320])
+    # The control thread may still be blocked reading stdin at interpreter shutdown.
+    os._exit(0)

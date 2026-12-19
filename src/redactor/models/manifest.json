@@ -1,0 +1,46 @@
+{
+  "face": {
+    "id": "face",
+    "sha256": "8f2383e4dd3cfbb4553ea8718107fc0423210dc964f9f4280604804ed2552fa4",
+    "sourceUrl": "https://media.githubusercontent.com/media/opencv/opencv_zoo/main/models/face_detection_yunet/face_detection_yunet_2023mar.onnx",
+    "version": "YuNet 2023mar",
+    "license": "MIT",
+    "runtime": "OpenCV FaceDetectorYN",
+    "input": "BGR HWC uint8",
+    "outputSchema": "face xywh landmarks confidence",
+    "threshold": 0.65
+  },
+  "plate": {
+    "id": "plate",
+    "sha256": "c3c1026ca7d0585dd88084d68182dd897113712fa734ae1557ca70174440c076",
+    "sourceUrl": "https://github.com/ankandrew/open-image-models/releases/download/assets/yolo-v9-t-640-license-plates-end2end.onnx",
+    "version": "YOLOv9-t assets",
+    "license": "Check upstream terms, not bundled",
+    "runtime": "ONNX Runtime",
+    "input": "RGB NCHW 640 letterbox /255",
+    "outputSchema": "N x 7 batch xyxy class score",
+    "threshold": 0.35
+  },
+  "det": {
+    "id": "det",
+    "sha256": "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9",
+    "sourceUrl": "https://files.pythonhosted.org/packages/ba/12/1e5497183bdbe782dbb91bad1d0d2297dba4d2831b2652657f7517bfc6df/rapidocr_onnxruntime-1.4.4-py3-none-any.whl",
+    "version": "PP-OCRv4 RapidOCR 1.4.4",
+    "license": "PaddleOCR Apache-2.0, external",
+    "runtime": "ONNX Runtime",
+    "input": "BGR NCHW /255 ImageNet",
+    "outputSchema": "probability map",
+    "threshold": 0.3
+  },
+  "rec": {
+    "id": "rec",
+    "sha256": "48fc40f24f6d2a207a2b1091d3437eb3cc3eb6b676dc3ef9c37384005483683b",
+    "sourceUrl": "https://files.pythonhosted.org/packages/ba/12/1e5497183bdbe782dbb91bad1d0d2297dba4d2831b2652657f7517bfc6df/rapidocr_onnxruntime-1.4.4-py3-none-any.whl",
+    "version": "PP-OCRv4 RapidOCR 1.4.4",
+    "license": "PaddleOCR Apache-2.0, external",
+    "runtime": "ONNX Runtime",
+    "input": "BGR NCHW height 48 /127.5 -1",
+    "outputSchema": "CTC embedded character dictionary",
+    "threshold": 0.75
+  }
+}

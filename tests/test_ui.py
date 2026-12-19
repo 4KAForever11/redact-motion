@@ -27,3 +27,22 @@ def test_editor(tmp_path,qtbot):
     w.remove()
     assert len(w.tracks)==2
     w.grab().save(str(tmp_path/"ui.png"))
+
+def test_jobs(tmp_path,qtbot):
+    w=Editor()
+    qtbot.addWidget(w)
+    errors=[]
+    w.warn=errors.append
+    w.ask=lambda _:True
+    w.load(str(sample(tmp_path/"输入.mp4")))
+    qtbot.waitUntil(lambda:w.process is None,timeout=20000)
+    assert not errors and w.m
+    w.add([[2,2],[52,52]])
+    w.launch("track",w.detected,m=w.m,t=w.current,n=0,d=1)
+    w.record()
+    qtbot.waitUntil(lambda:w.process is None,timeout=20000)
+    assert not errors and "版本" in w.status.text()
+    w.launch("export",lambda _:None,m=w.m,tracks=w.tracks,target=str(tmp_path/"输出.mp4"))
+    w.cancel()
+    qtbot.waitUntil(lambda:w.process is None,timeout=20000)
+    assert not errors and not (tmp_path/"输出.mp4").exists()

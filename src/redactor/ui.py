@@ -4,7 +4,9 @@ from copy import deepcopy
 from PySide6 import QtWidgets as W, QtCore as C, QtGui as G
 from .core import KINDS,SHAPES,MODES,INTERP,geometry,track,render,appendix
 from .canvas import Canvas,Timeline,icon
-from .media import frames,index,export
+from .media import frames,index
+from .jobs import Jobs
+from .detectors import required,weights
 from . import storage
 
 STYLE="""
@@ -59,12 +61,13 @@ def scroll(widget,width=0):
     if width:area.setFixedWidth(width)
     return area
 
-class Editor(W.QWidget):
+class Editor(W.QWidget,Jobs):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("Redact Motion · 视频打码")
         self.setWindowIcon(icon("shield-check","#57dfc1"))
         self.setStyleSheet(STYLE)
+        self.setup()
         self.resize(1240,800)
         self.m=self.frame=self.reader=None
         self.compare=self.syncing=False
@@ -101,6 +104,7 @@ class Editor(W.QWidget):
         self.shape=combo(SHAPES)
         self.shape.currentIndexChanged.connect(lambda:self.select(-1))
         side.addWidget(self.shape)
+        button(side,"完整扫描",self.scan,"scan-search")
         side.addSpacing(10)
         side.addWidget(label("轨迹"))
         self.filter=combo({"all":"全部轨迹",**KINDS,"review":"待复核","hidden":"隐藏辅助线","locked":"已锁定"})
@@ -167,6 +171,9 @@ class Editor(W.QWidget):
         edit=row(props)
         button(edit,"拆分",self.split,"scissors")
         button(edit,"删除",self.remove,"trash-2")
+        flow=row(props)
+        button(flow,"反追",lambda:self.follow(-1),"arrow-left")
+        button(flow,"前追",lambda:self.follow(1),"arrow-right")
         props.addStretch()
         self.slider=W.QSlider(C.Qt.Horizontal)
         self.slider.setRange(0,0)
@@ -180,6 +187,8 @@ class Editor(W.QWidget):
         bottom=row(layout)
         self.status=label("本地处理","muted")
         bottom.addWidget(self.status,1)
+        self.cancelbtn=button(bottom,"取消",self.cancel,"x")
+        self.cancelbtn.hide()
         self.audio=combo({-1:"静音"})
         bottom.addWidget(self.audio)
         self.strict=W.QCheckBox("高隐私")
@@ -202,9 +211,9 @@ class Editor(W.QWidget):
         if self.dirty and not self.ask("放弃未保存的修改？"):return
         path=path or W.QFileDialog.getOpenFileName(self,"打开视频或工程","","视频和工程 (*.mp4 *.mkv *.mov *.avi *.webm *.json);;所有文件 (*)")[0]
         if path:
-            try:self.open(path)
+            try:self.open(path,True)
             except Exception as e:self.warn(e)
-    def open(self,path):
+    def open(self,path,background=False):
         data=None
         if Path(path).suffix.lower()==".json":
             data=json.loads(Path(path).read_text("utf-8"))
@@ -212,7 +221,11 @@ class Editor(W.QWidget):
             if not path.exists():
                 path=W.QFileDialog.getOpenFileName(self,"重新关联原片")[0]
                 if not path:return
-        m=index(path)
+        if background:
+            return self.launch("index",lambda m:self.attach(m,data),path=str(path))
+        self.attach(index(path),data)
+    def attach(self,m,data):
+        path=m["path"]
         tracks=storage.validate(data,m) if data else []
         self.stop()
         self.m,self.tracks=m,tracks
@@ -235,6 +248,35 @@ class Editor(W.QWidget):
         self.canvas.fit()
         self.select(0)
         self.setWindowTitle(Path(path).name+" · Redact Motion")
+    def scan(self):
+        if not self.m:return self.load()
+        kind=self.kind.currentData()
+        if kind=="custom":return self.warn("自定义目标请先圈选，再进行前追或反追。")
+        try:
+            for k in required(kind):weights(k)
+        except ValueError as e:
+            if self.ask(f"{e}。从 GitHub 或 PyPI 下载并校验该类模型？视频保留在本机。"):
+                self.launch("install",lambda _:self.status.setText("已安装模型，可开始扫描"),kind=kind)
+            return
+        options={}
+        self.launch("analyze",self.detected,m=self.m,kind=kind,options=options)
+    def detected(self,ts):
+        if not ts:
+            self.status.setText("未检测到候选，仍需人工检查")
+            return
+        self.record()
+        self.tracks.extend(ts)
+        self.select(len(self.tracks)-len(ts),True)
+        self.status.setText(f"新增 {len(ts)} 条轨迹，请检查漏检及边界")
+    def follow(self,d):
+        t=self.current
+        if not t or t["locked"]:return
+        def apply(result):
+            self.record()
+            self.tracks[self.tracks.index(t)]=result
+            self.refresh()
+            self.status.setText("追踪已停止，请复核" if result["review"] else "追踪完成")
+        self.launch("track",apply,m=self.m,t=t,n=self.n,d=d)
     def save_project(self):
         if not self.m:return
         path=W.QFileDialog.getSaveFileName(self,"保存工程",str(Path(self.m["path"]).with_suffix(".redact.json")),"工程 (*.json)")[0]
@@ -408,11 +450,13 @@ class Editor(W.QWidget):
         if not self.strict.isChecked() and not self.ask("弱效果或未复核区域可能泄露信息，仍导出？"):return
         path=W.QFileDialog.getSaveFileName(self,"导出",str(Path(self.m["path"]).with_suffix(".redacted.mp4")),"MP4 (*.mp4)")[0]
         if path:
-            try:
-                export(self.m,self.tracks,path,self.audio.currentData())
-                self.status.setText("导出并校验完成")
-            except Exception as e:self.warn(e)
+            rev=self.rev
+            self.launch("export",lambda _:self.status.setText(f"版本 {rev} 已导出并校验"),m=self.m,tracks=self.tracks,target=path,audio=self.audio.currentData())
     def closeEvent(self,e):
+        if self.process:
+            self.cancel()
+            e.ignore()
+            return
         if self.dirty and not self.ask("关闭并放弃未保存的修改？"):e.ignore()
         else:self.stop()
 
