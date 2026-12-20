@@ -9,6 +9,7 @@ sys.path.insert(0, str(root / "src"))
 from test_media import sample
 from redactor.core import track
 from redactor.media import frames, index
+from redactor.proxy import Proxies
 
 exe = (
     Path(sys.argv[1]).resolve()
@@ -41,10 +42,15 @@ with tempfile.TemporaryDirectory() as d:
         print(op, events[-1]["event"])
         return json.loads(result.read_text("utf-8"))
 
-    m = run("index", path=str(src))
+    cache = Proxies()
+    m = run("index", path=str(src), cache_name=cache.name)
+    cache.stride, cache.entries = m.pop("proxyIndex")
+    assert cache.read(5, 0)[1][50, 5].max() < 25
+    cache.close()
     t = track("custom", "rect", [[10, 10], [60, 60]], 1, 6)
     t["keys"].update({"3": [[15, 10], [65, 60]], "5": [[12, 12], [62, 62]]})
     t["interpolation"] = "pchip"
+    assert run("track", m=m, t=t, n=1, d=1, gpu=True)["review"]
     run("export", m=m, tracks=[t], target=str(dst))
     assert [i for i, f in enumerate(frames(index(dst))) if f[30, 30].max() < 30] == [1, 2, 3, 4, 5]
     if "REDACT_MODELS" in env:

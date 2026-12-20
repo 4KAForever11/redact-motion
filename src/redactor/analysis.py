@@ -4,6 +4,7 @@ from scipy.optimize import linear_sum_assignment
 from .core import track, geometry, box
 from .media import frames
 from .detectors import Detector
+from .accelerate import device, faster_on_gpu
 
 
 def overlap(a, b):
@@ -125,18 +126,39 @@ def analyze(m, kind, progress, options):
     return all_tracks
 
 
-def motion(a, b, p, shape):
-    mask = np.zeros_like(a)
-    cv.fillPoly(mask, [np.int32(box(p) if shape in ("rect", "ellipse") else p)], 255)
-    features = cv.goodFeaturesToTrack(a, 100, 0.01, 4, mask=mask)
+def motion(a, b, p, shape, gpu=False):
+    # Retain the full-resolution texture and enough context for the LK pyramid.
+    pad = max(96, int(0.5 * np.linalg.norm(np.ptp(p, axis=0))))
+    x, y = np.maximum(0, np.floor(p.min(0)).astype(int) - pad)
+    r, h = np.minimum(a.shape[::-1], np.ceil(p.max(0)).astype(int) + pad + 1)
+    if x >= r or y >= h:
+        return
+    a, b = a[y:h, x:r], b[y:h, x:r]
+    p = p - [x, y]
+    u, v = np.maximum(0, np.floor(p.min(0)).astype(int) - 4)
+    right, bottom = np.minimum(a.shape[::-1], np.ceil(p.max(0)).astype(int) + 5)
+    if u >= right or v >= bottom:
+        return
+    area = a[v:bottom, u:right]
+    mask = np.zeros_like(area)
+    outline = box(p) if shape in ("rect", "ellipse") else p
+    cv.fillPoly(mask, [np.int32(outline - [u, v])], 255)
+    features = cv.goodFeaturesToTrack(area, 100, 0.01, 4, mask=mask)
     if features is None or len(features) < 8:
         return
+    features += np.float32([u, v])
 
     def flow(x, y, points):
         return cv.calcOpticalFlowPyrLK(x, y, points, None, winSize=(21, 21), maxLevel=3)
 
-    dest, ok, _ = flow(a, b, features)
-    back, ok2, _ = flow(b, a, dest)
+    if gpu:
+        a, b = cv.UMat(a), cv.UMat(b)
+        dest, ok, _ = flow(a, b, cv.UMat(features))
+        back, ok2, _ = flow(b, a, dest)
+        dest, ok, back, ok2 = (u.get() for u in (dest, ok, back, ok2))
+    else:
+        dest, ok, _ = flow(a, b, features)
+        back, ok2, _ = flow(b, a, dest)
     valid = ((ok & ok2).ravel() > 0) & (np.linalg.norm(back - features, axis=2).ravel() <= 1.5)
     if valid.sum() < 8:
         return
@@ -152,24 +174,23 @@ def motion(a, b, p, shape):
         12, 0.5 * np.linalg.norm(np.ptp(p, axis=0))
     ):
         return
-    return q
+    return q + [x, y]
 
 
-def propagate(m, t, n, d, progress):
+def propagate(m, t, n, d, progress, gpu=False):
     p = geometry(t, n, m["pts"])
     if p is None or t["locked"]:
         raise ValueError("请选中有效且未锁定的轨迹")
 
-    def gray(frame):
-        return cv.cvtColor(frame, cv.COLOR_BGR2GRAY)
+    name = device() if gpu else ""
 
     def walk():
         if d > 0:
-            for frame in frames(m, n, t["endExclusive"]):
-                yield gray(frame)
+            yield from frames(m, n, t["endExclusive"], gray=True)
         else:
-            for end in range(n + 1, t["start"], -8):
-                yield from reversed([gray(f) for f in frames(m, max(t["start"], end - 8), end)])
+            chunk = max(1, min(250, (192 << 20) // (m["width"] * m["height"])))
+            for end in range(n + 1, t["start"], -chunk):
+                yield from reversed(list(frames(m, max(t["start"], end - chunk), end, gray=True)))
 
     prev = None
     total = t["endExclusive"] - n if d > 0 else n - t["start"] + 1
@@ -178,12 +199,22 @@ def propagate(m, t, n, d, progress):
         if prev is not None:
             if k in t["keys"] or k in t["overrides"]:
                 break
-            q = motion(prev, img, p, t["shape"])
-            if q is None or cv.absdiff(img, prev).mean() > 45:
+            if name and gpu == "auto" and step == 1:
+                if not faster_on_gpu(lambda use: motion(prev, img, p, t["shape"], gpu=use)):
+                    name = ""
+            try:
+                q = motion(prev, img, p, t["shape"], gpu=bool(name))
+            except (cv.error, RuntimeError):
+                if not name:
+                    raise
+                name = ""
+                q = motion(prev, img, p, t["shape"])
+            if q is None or cv.norm(img, prev, cv.NORM_L1) > 39 * img.size:
                 t["review"][k] = "跟踪已中止，请检查余下区间并补关键帧"
                 break
             p = q
             t["samples"][k] = p.tolist()
         prev = img
-        progress("追踪", step + 1, total)
+        stage = f"追踪 · GPU {name}" if name else "追踪 · CPU"
+        progress("追踪 · 自动测速" if not step and gpu == "auto" else stage, step + 1, total)
     return t

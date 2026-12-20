@@ -20,7 +20,7 @@ def video(c):
     )
 
 
-def index(path, progress=lambda *a: None):
+def index(path, progress=lambda *a: None, proxies=None):
     path = Path(path).resolve()
     first = None
     pts = []
@@ -32,6 +32,7 @@ def index(path, progress=lambda *a: None):
         if v.sample_aspect_ratio not in (None, 1):
             raise ValueError("请先转为方形像素")
         tb = v.time_base
+        v.thread_type = "AUTO"
         for f in c.decode(v):
             if f.pts is None or (pts and f.pts <= pts[-1]):
                 raise ValueError("展示时间戳缺失或不递增，请先修复视频")
@@ -49,6 +50,8 @@ def index(path, progress=lambda *a: None):
                 first = info
             if f.key_frame:
                 keys.append(f.pts)
+            if proxies is not None:
+                proxies.append(len(pts), f)
             pts.append(f.pts)
             progress("索引", len(pts), v.frames)
         if not pts or v.frames and v.frames != len(pts):
@@ -85,20 +88,33 @@ def pixels(f):
     return np.ascontiguousarray(np.rot90(f.to_ndarray(format="bgr24"), f.rotation // 90))
 
 
-def frames(m, start=0, end=None):
+def frames(m, start=0, end=None, *, gray=False, cancelled=None, raw=False):
     with av.open(m["path"]) as c:
         v = video(c)
+        if gray or cancelled:
+            v.thread_type = "AUTO"
         pts = m["pts"]
         key = max((k for k in m["keys"] if k <= pts[start]), default=None)
         if start and key is not None:
             c.seek(key, stream=v)
         n = start
         for f in c.decode(v):
+            if cancelled and cancelled():
+                return
             if f.pts < pts[start]:
                 continue
             if f.pts != pts[n]:
                 raise ValueError("定位失败，请重新打开源文件")
-            yield pixels(f)
+            if raw:
+                yield f
+            elif gray:
+                plane = f.planes[0]
+                y = np.ndarray(
+                    (f.height, f.width), np.uint8, buffer=plane, strides=(plane.line_size, 1)
+                )
+                yield np.rot90(y, m["rotation"] // 90).copy()
+            else:
+                yield pixels(f)
             n += 1
             if n == (end or len(pts)):
                 return

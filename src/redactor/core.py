@@ -157,30 +157,55 @@ def texture(quad, w, h, strength):
     )
 
 
-def render(frame, tracks, n, pts):
-    out = frame.copy()
+def render(frame, tracks, n, pts, *, source_size=None, gpu=False):
+    out = frame
+    scale = None
+    if source_size and source_size != frame.shape[:2][::-1]:
+        scale = np.array(frame.shape[:2][::-1]) / source_size
     for t in sorted(tracks, key=lambda t: {"solid": 2, "synthetic": 1}.get(t["mode"], 0)):
         if not t["enabled"]:
             continue
         p = geometry(t, n, pts)
         if p is None:
             continue
+        if scale is not None:
+            p = p * scale
+
+            def scaled(value):
+                return int(np.ceil(value * scale.max()))
+
+            t = dict(
+                t,
+                margin=scaled(t["margin"]),
+                feather=scaled(t["feather"]),
+                strength=max(1, scaled(t["strength"])),
+                marginSteps=[(k, scaled(d)) for k, d in t.get("marginSteps", [])],
+            )
         mask = patch(t, p, n, frame.shape[1], frame.shape[0])
         if mask is None:
             continue
         sl, alpha, q = mask
+        if out is frame:
+            out = frame.copy()
         roi = out[sl]
         h, w = roi.shape[:2]
         s = t["strength"]
         if t["mode"] == "solid":
-            effect = 0
+            effect = np.zeros_like(roi) if source_size or gpu else 0
         elif t["mode"] == "synthetic":
             effect = texture(q, w, h, s)
         elif t["mode"] == "blur":
-            effect = cv.GaussianBlur(roi, (2 * s + 1,) * 2, s / 2)
+            effect = cv.GaussianBlur(cv.UMat(roi) if gpu else roi, (2 * s + 1,) * 2, s / 2)
         else:
             small = cv.resize(roi, (max(1, w // s), max(1, h // s)), interpolation=cv.INTER_AREA)
             effect = cv.resize(small, (w, h), interpolation=cv.INTER_NEAREST)
-        a = alpha[:, :, None].astype(np.float32) / 255
-        roi[:] = np.rint(roi * (1 - a) + effect * a)
+        a = alpha.astype(np.float32) / 255
+        if gpu:
+            overlay = effect if isinstance(effect, cv.UMat) else cv.UMat(effect)
+            roi[:] = cv.blendLinear(cv.UMat(roi), overlay, cv.UMat(1 - a), cv.UMat(a)).get()
+        elif source_size:
+            roi[:] = cv.blendLinear(roi, effect, 1 - a, a)
+        else:
+            a = a[:, :, None]
+            roi[:] = np.rint(roi * (1 - a) + effect * a)
     return out

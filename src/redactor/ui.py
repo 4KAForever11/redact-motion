@@ -1,9 +1,11 @@
 import json, sys, uuid, os
+from bisect import bisect_right
+from .proxy import Proxies
 from pathlib import Path
 from copy import deepcopy
 from PySide6 import QtWidgets as W, QtCore as C, QtGui as G
 from .core import KINDS, SHAPES, MODES, INTERP, geometry, track, render, appendix
-from .canvas import Canvas, Timeline, icon
+from .canvas import Canvas, Timeline, SeekBar, icon
 from .media import frames, index
 from .jobs import Jobs
 from .preview import Decoder
@@ -11,25 +13,7 @@ from .review import Review, pending
 from .detectors import required, weights
 from . import storage
 
-STYLE = """
-QWidget{background:#1c1e22;color:#e6e9ee;font:13px 'Microsoft YaHei UI'}
-QLabel#brand{font:bold 17px 'Segoe UI';color:#66eaca;padding:6px}
-QLabel#muted{color:#9fa9b9;padding:4px}
-QLabel#heading{font-weight:bold;padding:7px 0;color:#efeff1}
-QPushButton,QComboBox,QSpinBox,QLineEdit{border:1px solid #393e45;background:#292d33;border-radius:5px;padding:6px 8px;min-height:18px}
-QPushButton:hover,QComboBox:hover{background:#373f47;border-color:#52616b}
-QPushButton:disabled,QComboBox:disabled,QSpinBox:disabled{color:#74787e}
-QPushButton#primary{background:#57dfc1;color:#0d2723;border:none;font-weight:bold;padding:8px 15px}
-QPushButton#primary:hover{background:#77efd3}
-QGraphicsView,QListWidget{background:#0e1013;border:1px solid #31343b;border-radius:6px}
-QListWidget::item{padding:9px}
-QListWidget::item:selected{background:#20473e;color:#92f7df}
-QSlider::groove:horizontal{height:4px;background:#444b55}
-QSlider::sub-page:horizontal{background:#4ec8ae}
-QSlider::handle:horizontal{width:12px;background:#7bf2d5;margin:-5px 0;border-radius:5px}
-QScrollArea{border:none}
-QToolTip{background:#373d44;color:white}
-"""
+from .controls import Choices, STYLE, heading, rule
 
 
 def label(name, style="heading"):
@@ -44,6 +28,9 @@ def button(parent, caption, fn=None, symbol=None, tip=None, primary=False):
     w.setFocusPolicy(C.Qt.NoFocus)
     if primary:
         w.setObjectName("primary")
+    if not caption:
+        w.setObjectName("plain")
+        w.setFixedWidth(34)
     if symbol:
         w.setIcon(icon(symbol, "#112f28" if primary else "#d2d8df"))
     if tip:
@@ -94,6 +81,8 @@ class Editor(W.QWidget, Jobs):
         self.autosave.timeout.connect(self.backup)
         self.resize(1240, 800)
         self.m = self.frame = None
+        self.proxy = False
+        self.device_name = None
         self.decoder = Decoder(self)
         self.decoder.ready.connect(self.decoded)
         self.playing = False
@@ -110,6 +99,9 @@ class Editor(W.QWidget, Jobs):
         layout = W.QVBoxLayout(self)
         layout.setContentsMargins(14, 10, 14, 10)
         header = row(layout)
+        logo = label("")
+        logo.setPixmap(icon("shield-check", "#68e5c6").pixmap(26, 26))
+        header.addWidget(logo)
         header.addWidget(label("Redact Motion", "brand"))
         button(header, "打开", self.load, "folder-open", "视频或工程")
         button(header, "保存工程", self.save_project, "save")
@@ -118,24 +110,32 @@ class Editor(W.QWidget, Jobs):
         header.addStretch()
         button(header, "复核", self.review, "list-checks")
         button(header, "导出 MP4", self.save, "download", primary=True)
+        rule(layout)
         main = row(layout)
-        layout.setStretch(1, 1)
+        main.setSpacing(10)
+        layout.setStretch(2, 1)
         left = W.QWidget()
-        left.setFixedWidth(180)
+        left.setFixedWidth(202)
         side = W.QVBoxLayout(left)
         side.setContentsMargins(0, 0, 5, 0)
         main.addWidget(left)
-        side.addWidget(label("打码目标"))
-        self.kind = combo(KINDS)
-        for i, name in enumerate(["box", "car", "scan-face", "scan-text"]):
-            self.kind.setItemIcon(i, icon(name))
+        heading(side, "打码目标", "crosshair")
+        self.symbols = ["box", "car", "scan-face", "scan-text"]
+        self.kind = Choices(KINDS, self.symbols)
         side.addWidget(self.kind)
-        self.shape = combo(SHAPES)
+        self.shape = Choices(
+            SHAPES, ["rectangle-horizontal", "circle", "vector-square", "pentagon"], True
+        )
         self.shape.currentIndexChanged.connect(lambda: self.select(-1))
         side.addWidget(self.shape)
-        button(side, "完整扫描", self.scan, "scan-search")
-        side.addSpacing(10)
-        side.addWidget(label("轨迹"))
+        self.scanbtn = button(side, "完整扫描", self.scan, "scan-search")
+        self.scanbtn.setObjectName("scan")
+        self.kind.currentIndexChanged.connect(self.target_changed)
+        self.target_changed()
+        side.addSpacing(5)
+        rule(side)
+        self.track_count = label("0", "muted")
+        heading(side, "轨迹", "layers").addWidget(self.track_count)
         self.filter = combo(
             {
                 "all": "全部轨迹",
@@ -150,41 +150,64 @@ class Editor(W.QWidget, Jobs):
         self.list = W.QListWidget()
         self.list.itemClicked.connect(lambda it: self.select(self.list.row(it), True))
         side.addWidget(self.list, 1)
-        button(side, "导入轨迹 JSON", self.import_tracks)
+        button(side, "导入轨迹", self.import_tracks, "file-json")
         center = W.QVBoxLayout()
         main.addLayout(center, 1)
-        self.info = label("未打开视频", "muted")
-        center.addWidget(self.info)
+        title = row(center)
+        self.media_name = label("预览", "heading")
+        self.media_name.setTextFormat(C.Qt.PlainText)
+        self.media_name.setSizePolicy(W.QSizePolicy.Ignored, W.QSizePolicy.Preferred)
+        title.addWidget(self.media_name, 1)
+        self.resolution = label("", "muted")
+        title.addWidget(self.resolution)
+        self.info = label("", "muted")
+        title.addWidget(self.info)
         self.canvas = Canvas(self)
         stack = W.QGridLayout()
         stack.setContentsMargins(0, 0, 0, 0)
         center.addLayout(stack, 1)
         stack.addWidget(self.canvas, 0, 0)
         self.empty = W.QWidget()
-        self.empty.setStyleSheet("background:transparent")
+        self.empty.setObjectName("empty")
+        self.empty.setStyleSheet("QWidget#empty{background:transparent}")
         empty = W.QVBoxLayout(self.empty)
         mark = label("")
-        mark.setPixmap(icon("film", "#67717c").pixmap(48, 48))
+        mark.setPixmap(icon("film", "#7edac7").pixmap(46, 46))
         mark.setAlignment(C.Qt.AlignCenter)
         empty.addWidget(mark)
-        button(empty, "打开本地视频", self.load, "folder-open", primary=True)
+        empty.addWidget(label("还没有打开视频", "emptyTitle"), 0, C.Qt.AlignCenter)
+        empty.addWidget(label("拖入视频或 Redact Motion 工程", "muted"), 0, C.Qt.AlignCenter)
+        empty.addSpacing(8)
+        button(empty, "打开文件", self.load, "folder-open", primary=True)
         stack.addWidget(self.empty, 0, 0, C.Qt.AlignCenter)
         tools = row(center)
-        button(tools, "", lambda: self.step(-1), "step-back", "上一帧")
+        self.clock_label = label("00:00.000", "time")
+        tools.addWidget(self.clock_label)
+        self.frame_label = label("", "muted")
+        tools.addWidget(self.frame_label)
+        tools.addStretch()
+        button(tools, "", lambda: self.step(-1), "step-back", "上一帧  ←")
         self.playbtn = button(tools, "", self.play, "play", "播放 / 暂停")
-        button(tools, "", lambda: self.step(1), "step-forward", "下一帧")
+        self.playbtn.setObjectName("play")
+        self.playbtn.setFixedSize(32, 32)
+        self.playbtn.setIcon(icon("play", "#102b25"))
+        button(tools, "", lambda: self.step(1), "step-forward", "下一帧  →")
         tools.addStretch()
         eye = button(tools, "", None, "eye", "按住对照原片")
         eye.pressed.connect(lambda: self.original(True))
         eye.released.connect(lambda: self.original(False))
-        button(tools, "1:1", self.canvas.actual)
+        button(tools, "1:1", self.canvas.actual, tip="原始尺寸").setObjectName("plain")
         button(tools, "", self.canvas.fit, "maximize", "适应画布")
         self.panel = W.QWidget()
         main.addWidget(scroll(self.panel, 234))
         props = W.QVBoxLayout(self.panel)
         props.setContentsMargins(7, 0, 5, 0)
-        props.addWidget(label("轨迹属性"))
+        props.setSpacing(6)
+        heading(props, "轨迹属性", "sliders-horizontal")
         form = W.QFormLayout()
+        form.setFieldGrowthPolicy(W.QFormLayout.AllNonFixedFieldsGrow)
+        form.setHorizontalSpacing(16)
+        form.setVerticalSpacing(5)
         props.addLayout(form)
         self.fields = {}
         for name, title, opts in [
@@ -206,6 +229,10 @@ class Editor(W.QWidget, Jobs):
             self.fields[name] = w
             form.addRow(title, w)
         self.first, self.last = self.fields["start"], self.fields["endExclusive"]
+        rule(props)
+        flags = W.QGridLayout()
+        flags.setHorizontalSpacing(3)
+        props.addLayout(flags)
         for name, title in [
             ("locked", "锁定轨迹"),
             ("hidden", "隐藏辅助线"),
@@ -214,33 +241,42 @@ class Editor(W.QWidget, Jobs):
             w = W.QCheckBox(title)
             self.fields[name] = w
             w.clicked.connect(lambda _, k=name: self.change(k))
-            props.addWidget(w)
+            flags.addWidget(w, flags.count() // 2, flags.count() % 2)
         self.single = W.QCheckBox("仅修当前帧")
-        props.addWidget(self.single)
+        flags.addWidget(self.single, 1, 1)
+        rule(props)
+        heading(props, "运动追踪", "scan-line")
+        flow = row(props)
+        button(flow, "反向追踪", lambda: self.follow(-1), "arrow-left")
+        button(flow, "向前追踪", lambda: self.follow(1), "arrow-right")
         self.revert_frame = button(props, "恢复本帧原轨迹", self.clear_override)
         button(props, "添加关键帧", self.key, "diamond-plus")
         edit = row(props)
         button(edit, "拆分", self.split, "scissors")
         button(edit, "删除", self.remove, "trash-2")
-        flow = row(props)
-        button(flow, "反追", lambda: self.follow(-1), "arrow-left")
-        button(flow, "前追", lambda: self.follow(1), "arrow-right")
         props.addStretch()
-        self.slider = W.QSlider(C.Qt.Horizontal)
+        self.slider = SeekBar()
         self.slider.setRange(0, 0)
         self.slider.valueChanged.connect(self.seek)
         self.slider.sliderPressed.connect(self.stop)
+        self.slider.sliderReleased.connect(self.refine)
         self.slider.setTracking(True)
         layout.addWidget(self.slider)
         self.timeline = Timeline(self)
         area = scroll(self.timeline)
-        area.setFixedHeight(80)
+        area.setFixedHeight(56)
         layout.addWidget(area)
         bottom = row(layout)
         self.status = label("本地处理", "muted")
         bottom.addWidget(self.status, 1)
         self.cancelbtn = button(bottom, "取消", self.cancel, "x")
         self.cancelbtn.hide()
+        self.accel = combo({"auto": "自动测速", True: "GPU 优先", False: "仅 CPU"})
+        self.accel.currentIndexChanged.connect(self.backend_changed)
+        self.accel.setToolTip("OpenCL 加速遮挡合成和双向光流追踪")
+        self.device_label = label("", "muted")
+        bottom.addWidget(self.device_label)
+        bottom.addWidget(self.accel)
         self.audio = combo({-1: "静音"})
         bottom.addWidget(self.audio)
         self.strict = W.QCheckBox("高隐私")
@@ -248,6 +284,7 @@ class Editor(W.QWidget, Jobs):
         bottom.addWidget(self.strict)
         self.refresh()
         self.setAcceptDrops(True)
+        W.QApplication.instance().installEventFilter(self)
         for shortcut, fn in [
             ("Ctrl+O", self.load),
             ("Ctrl+S", self.save_project),
@@ -307,11 +344,18 @@ class Editor(W.QWidget, Jobs):
                 path = W.QFileDialog.getOpenFileName(self, "重新关联原片")[0]
                 if not path:
                     return
+        cache = Proxies()
         if background:
-            return self.launch("index", lambda m: self.attach(m, data), path=str(path))
-        self.attach(index(path), data)
+            name = cache.name if os.name == "nt" and cache.buffer is not None else None
+            return self.launch(
+                "index", lambda m: self.attach(m, data, cache), path=str(path), cache_name=name
+            )
+        self.attach(index(path, proxies=cache), data, cache)
 
-    def attach(self, m, data):
+    def attach(self, m, data, cache):
+        if "proxyIndex" in m:
+            cache.stride, cache.entries = m.pop("proxyIndex")
+        self.proxy = False
         path = m["path"]
         tracks = storage.validate(data, m) if data else []
         self.stop()
@@ -321,7 +365,12 @@ class Editor(W.QWidget, Jobs):
         self.future.clear()
         self.decoder.shutdown()
         self.decoder.deleteLater()
-        self.decoder = Decoder(self)
+        self.decoder = Decoder(self, cache)
+        self.decoder.backend.connect(self.set_device)
+        if self.accel.currentData():
+            self.decoder.warm = self.accel.currentData()
+            self.decoder.start()
+        self.slider.media = m
         self.decoder.ready.connect(self.decoded)
         self.sel = -1
         self.rev = data["revision"] if data else 0
@@ -344,6 +393,18 @@ class Editor(W.QWidget, Jobs):
         self.canvas.fit()
         self.select(0)
         self.setWindowTitle(Path(path).name + " · Redact Motion")
+        self.media_name.setText(
+            self.media_name.fontMetrics().elidedText(Path(path).name, C.Qt.ElideMiddle, 240)
+        )
+        self.media_name.setToolTip(path)
+        self.resolution.setText(f"{m['width']} × {m['height']}")
+        self.status.setText("本地处理")
+        self.canvas.setFocus()
+
+    def target_changed(self):
+        custom = self.kind.currentData() == "custom"
+        self.scanbtn.setEnabled(not custom)
+        self.scanbtn.setToolTip("选择车牌、人脸或文字进行扫描" if custom else "扫描整个视频")
 
     def scan(self):
         if not self.m:
@@ -394,7 +455,7 @@ class Editor(W.QWidget, Jobs):
 
     def follow(self, d):
         t = self.current
-        if not t or t["locked"]:
+        if not t or t["locked"] or self.slider.value() != self.n:
             return
 
         def apply(result):
@@ -403,7 +464,7 @@ class Editor(W.QWidget, Jobs):
             self.refresh()
             self.status.setText("追踪已停止，请复核" if result["review"] else "追踪完成")
 
-        self.launch("track", apply, m=self.m, t=t, n=self.n, d=d)
+        self.launch("track", apply, m=self.m, t=t, n=self.n, d=d, gpu=self.accel.currentData())
 
     def backup(self):
         if self.m and self.dirty:
@@ -492,6 +553,7 @@ class Editor(W.QWidget, Jobs):
 
     def refresh(self):
         self.syncing = True
+        self.track_count.setText(str(len(self.tracks)))
         self.list.clear()
         filt = self.filter.currentData()
         for i, t in enumerate(self.tracks):
@@ -500,11 +562,21 @@ class Editor(W.QWidget, Jobs):
                 + (" 锁" if t["locked"] else "")
                 + (" 停用" if not t["enabled"] else "")
             )
-            self.list.addItem(f"{i + 1:02}   {KINDS[t['kind']]}{flags}")
+            self.list.addItem(
+                W.QListWidgetItem(
+                    icon(self.symbols[list(KINDS).index(t["kind"])]),
+                    f" {KINDS[t['kind']]}  {i + 1:02}{flags}",
+                )
+            )
             self.list.item(i).setHidden(filt not in ("all", t["kind"]) and not t.get(filt))
         self.list.setCurrentRow(self.sel)
         t = self.current
-        self.panel.setEnabled(bool(t) and self.canvas.isEnabled())
+        self.panel.setEnabled(
+            bool(t)
+            and self.slider.value() == self.n
+            and not self.playing
+            and not self.slider.isSliderDown()
+        )
         if t:
             for k, w in self.fields.items():
                 w.setEnabled(k in ("locked", "hidden") or not t["locked"])
@@ -515,13 +587,12 @@ class Editor(W.QWidget, Jobs):
                 else:
                     w.setChecked(t[k])
             self.fields["strength"].setEnabled(not t["locked"] and t["mode"] != "solid")
-        self.timeline.setMinimumHeight(max(50, 23 * len(self.tracks)))
-        self.timeline.update()
+        self.timeline.rebuild()
         self.syncing = False
         self.preview()
 
     def clear_override(self):
-        if not self.canvas.isEnabled():
+        if self.slider.value() != self.n:
             return
         t = self.current
         k = str(self.n)
@@ -560,7 +631,7 @@ class Editor(W.QWidget, Jobs):
         self.refresh()
 
     def key(self, xy=None):
-        if not self.canvas.isEnabled():
+        if self.slider.value() != self.n:
             return
         t = self.current
         if not t or t["locked"]:
@@ -576,7 +647,7 @@ class Editor(W.QWidget, Jobs):
         self.refresh()
 
     def split(self):
-        if not self.canvas.isEnabled():
+        if self.slider.value() != self.n:
             return
         t = self.current
         if not t or t["locked"] or not t["start"] < self.n < t["endExclusive"]:
@@ -607,12 +678,13 @@ class Editor(W.QWidget, Jobs):
             return
         n, i, why = next((r for r in risks if r[0] >= self.n), risks[0])
         self.stop()
-        if n != self.n or self.slider.value() != self.n:
+        if self.proxy or n != self.n or self.slider.value() != self.n:
             self.canvas.reset()
             self.decoder.serial += 1
             self.canvas.setEnabled(True)
             try:
                 self.frame = next(frames(self.m, n))
+                self.proxy = False
             except Exception as e:
                 with C.QSignalBlocker(self.slider):
                     self.slider.setValue(self.n)
@@ -649,49 +721,87 @@ class Editor(W.QWidget, Jobs):
             self.status.setText(f"剩余 {len(pending(self.tracks))} 项待复核")
             self.refresh()
 
+    def set_device(self, name):
+        if self.sender() is self.decoder:
+            self.device_name = name
+            self.backend_changed(False)
+
+    def backend_changed(self, request=True):
+        gpu = self.accel.currentData()
+        desc = (self.device_name or "CPU 回退") if gpu and self.device_name is not None else ""
+        self.device_label.setText(desc)
+        if request is not False and self.m:
+            self.seek(self.slider.value())
+
+    def refine(self):
+        if self.m:
+            self.seek(self.slider.value())
+
     def seek(self, n):
         if self.m:
+            if n != self.n or self.slider.isSliderDown():
+                self.panel.setEnabled(False)
             self.canvas.reset()
-            self.canvas.setEnabled(False)
-            self.panel.setEnabled(False)
-            self.decoder.request(self.m, n)
+            self.timeline.update()
+            self.decoder.request(
+                self.m,
+                n,
+                self.tracks,
+                self.rev,
+                self.slider.isSliderDown(),
+                self.playing,
+                self.accel.currentData(),
+            )
 
-    def decoded(self, token, frame, error):
+    def decoded(self, token, result, error):
         if self.sender() is not self.decoder or token != self.decoder.serial:
             return
-        self.canvas.setEnabled(True)
-        self.panel.setEnabled(bool(self.current))
         if error:
+            self.playing = False
             self.stop()
+            self.panel.setEnabled(bool(self.current))
             with C.QSignalBlocker(self.slider):
                 self.slider.setValue(self.n)
             self.warn(error)
             return
-        self.frame = frame
-        self.display(self.slider.value())
+        n, self.frame, painted, self.proxy, revision = result
+        self.panel.setEnabled(
+            bool(self.current)
+            and n == self.slider.value()
+            and not self.playing
+            and not self.slider.isSliderDown()
+        )
+        self.display(n, painted if revision == self.rev else None)
         if self.playing:
             self.schedule()
 
-    def display(self, n):
+    def display(self, n, painted=None):
         self.n = n
         self.timeline.update()
         m = self.m
         secs = (m["pts"][n] - m["pts"][0]) * m["timeBase"][0] / m["timeBase"][1]
-        self.info.setText(
-            f"{m['width']} × {m['height']}     {int(secs // 60):02}:{secs % 60:06.3f}     帧 {n} / {len(m['pts']) - 1}"
-        )
-        self.preview()
+        mode = "快速预览" if self.proxy else "原分辨率"
+        self.info.setText(mode)
+        self.clock_label.setText(f"{int(secs // 60):02}:{secs % 60:06.3f}")
+        self.frame_label.setText(f"{n} / {len(m['pts']) - 1} 帧")
+        self.preview(painted)
 
-    def preview(self):
+    def preview(self, painted=None):
         self.revert_frame.setVisible(
             bool(self.current and str(self.n) in self.current["overrides"])
         )
         if self.m and self.frame is not None:
-            self.canvas.show_frame(
-                self.frame
-                if self.compare
-                else render(self.frame, self.tracks, self.n, self.m["pts"])
-            )
+            if self.compare:
+                painted = self.frame
+            elif painted is None:
+                painted = render(
+                    self.frame,
+                    self.tracks,
+                    self.n,
+                    self.m["pts"],
+                    source_size=(self.m["width"], self.m["height"]),
+                )
+            self.canvas.show_frame(painted)
 
     def original(self, flag):
         self.compare = flag
@@ -703,9 +813,12 @@ class Editor(W.QWidget, Jobs):
         return super().event(e)
 
     def stop(self):
+        was_playing = self.playing
         self.playing = False
+        if was_playing and self.m and not self.slider.isSliderDown():
+            self.refine()
         self.timer.stop()
-        self.playbtn.setIcon(icon("play"))
+        self.playbtn.setIcon(icon("play", "#102b25"))
 
     def step(self, d):
         self.stop()
@@ -717,7 +830,7 @@ class Editor(W.QWidget, Jobs):
         if self.playing:
             return self.stop()
         self.playing = True
-        self.playbtn.setIcon(icon("pause"))
+        self.playbtn.setIcon(icon("pause", "#102b25"))
         self.clock.start()
         self.start_n = 0 if self.n == self.slider.maximum() else self.n
         if self.start_n != self.n:
@@ -734,7 +847,26 @@ class Editor(W.QWidget, Jobs):
 
     def advance(self):
         if self.playing:
-            self.slider.setValue(self.n + 1)
+            pts = self.m["pts"]
+            num, den = self.m["timeBase"]
+            now = pts[self.start_n] + self.clock.elapsed() * den / (1000 * num)
+            self.slider.setValue(max(self.n + 1, bisect_right(pts, now) - 1))
+
+    def eventFilter(self, obj, e):
+        if (
+            e.type() == C.QEvent.KeyPress
+            and self.m
+            and isinstance(obj, W.QWidget)
+            and obj.window() is self
+            and not e.modifiers()
+            and not isinstance(obj, (W.QLineEdit, W.QAbstractSpinBox))
+            and not W.QApplication.activePopupWidget()
+            and not W.QApplication.activeModalWidget()
+        ):
+            if e.key() in (C.Qt.Key_Left, C.Qt.Key_Right):
+                self.step(1 if e.key() == C.Qt.Key_Right else -1)
+                return True
+        return super().eventFilter(obj, e)
 
     def keyPressEvent(self, e):
         if isinstance(self.focusWidget(), (W.QLineEdit, W.QSpinBox)):
@@ -749,7 +881,7 @@ class Editor(W.QWidget, Jobs):
             C.Qt.Key_Escape: self.canvas.reset,
         }
         if e.key() in actions:
-            if not self.canvas.isEnabled() and e.key() in (C.Qt.Key_I, C.Qt.Key_O, C.Qt.Key_K):
+            if self.slider.value() != self.n and e.key() in (C.Qt.Key_I, C.Qt.Key_O, C.Qt.Key_K):
                 return
             actions[e.key()]()
         else:

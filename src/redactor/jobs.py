@@ -52,7 +52,7 @@ class Jobs:
             self.result = r
             if r["event"] == "progress":
                 self.status.setText(
-                    f"CPU   ·   版本 {r['revision']}   ·   {r['stage']}   {r['doneFrames']} / {r['totalFrames'] or '?'}"
+                    f"{r['stage']}   ·   {r['doneFrames']} / {r['totalFrames'] or '?'}"
                 )
 
     def finished(self, *_):
@@ -76,4 +76,5 @@ class Jobs:
         except Exception as e:
             self.warn(e)
         finally:
+            self.callback = None
             work.cleanup()

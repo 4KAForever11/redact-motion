@@ -55,7 +55,14 @@ def run():
         if op == "export":
             result = export(**args, progress=progress)
         elif op == "index":
-            result = index(**args, progress=progress)
+            from .proxy import Proxies
+
+            name = args.pop("cache_name", None)
+            cache = Proxies(name) if name else None
+            result = index(**args, progress=progress, proxies=cache)
+            if cache:
+                result["proxyIndex"] = [cache.stride, cache.entries]
+                cache.close()
         elif op == "install":
             from .detectors import install
 

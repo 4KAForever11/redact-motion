@@ -1,9 +1,11 @@
 from pathlib import Path
+from functools import lru_cache
 import numpy as np
 from PySide6 import QtWidgets as W, QtCore as C, QtGui as G
 from .core import box, geometry
 
 
+@lru_cache(64)
 def icon(name, color="#dde3e8"):
     data = (Path(__file__).parent / "icons" / (name + ".svg")).read_bytes()
     pm = G.QPixmap()
@@ -54,6 +56,9 @@ class Canvas(W.QGraphicsView):
         h, w = bgr.shape[:2]
         img = G.QImage(bgr.data, w, h, bgr.strides[0], G.QImage.Format_BGR888)
         self.pic.setPixmap(G.QPixmap.fromImage(img))
+        width, height = self.editor.m["width"], self.editor.m["height"]
+        self.pic.setTransform(G.QTransform.fromScale(width / w, height / h))
+        w, h = width, height
         if self.sceneRect().size() != C.QSizeF(w, h):
             self.setSceneRect(0, 0, w, h)
             self.fit()
@@ -99,7 +104,7 @@ class Canvas(W.QGraphicsView):
 
     def mousePressEvent(self, e):
         ed = self.editor
-        if not ed.m or ed.compare:
+        if not ed.m or ed.compare or ed.n != ed.slider.value():
             return
         ed.stop()
         self.setFocus()
@@ -180,41 +185,126 @@ class Canvas(W.QGraphicsView):
                 self.editor.key(q.tolist())
 
 
+class SeekBar(W.QSlider):
+    def __init__(self):
+        super().__init__(C.Qt.Horizontal)
+        self.setFixedHeight(36)
+        self.setCursor(C.Qt.PointingHandCursor)
+        self.media = None
+
+    def move_to(self, x):
+        self.setValue(round((x - 7) * self.maximum() / max(1, self.width() - 14)))
+
+    def mousePressEvent(self, e):
+        if e.button() == C.Qt.LeftButton:
+            self.setFocus()
+            self.setSliderDown(True)
+            self.move_to(e.position().x())
+
+    def mouseMoveEvent(self, e):
+        if self.isSliderDown():
+            self.move_to(e.position().x())
+
+    def mouseReleaseEvent(self, e):
+        if self.isSliderDown():
+            self.move_to(e.position().x())
+            self.setSliderDown(False)
+
+    def paintEvent(self, e):
+        p = G.QPainter(self)
+        span = self.width() - 14
+        steps = max(1, span // 100)
+        p.setFont(G.QFont("Consolas", 9))
+        for i in range(steps * 5 + 1):
+            x = 7 + round(span * i / (steps * 5))
+            p.setPen(G.QColor("#56606b"))
+            p.drawLine(x, 22 if i % 5 == 0 else 25, x, 28)
+            if i % 5 == 0 and self.media:
+                pts = self.media["pts"]
+                num, den = self.media["timeBase"]
+                sec = (pts[round(self.maximum() * i / (steps * 5))] - pts[0]) * num / den
+                p.setPen(G.QColor("#a1aab6"))
+                p.drawText(
+                    max(1, min(self.width() - 65, x - 30)),
+                    14,
+                    f"{int(sec // 60):02}:{sec % 60:04.1f}",
+                )
+        x = 7 + round(span * self.value() / max(1, self.maximum()))
+        p.fillRect(7, 28, span, 3, G.QColor("#39404b"))
+        p.fillRect(7, 28, x - 7, 3, G.QColor("#55d9be"))
+        p.setRenderHint(G.QPainter.Antialiasing)
+        p.setPen(C.Qt.NoPen)
+        p.setBrush(G.QColor("#6aefd1"))
+        p.drawEllipse(C.QPoint(x, 29), 6, 6)
+
+
 class Timeline(W.QWidget):
     def __init__(self, ed):
         super().__init__()
         self.ed = ed
         self.setMinimumHeight(50)
+        self.setCursor(C.Qt.PointingHandCursor)
+        self.layer = None
+
+    def rebuild(self):
+        self.layer = None
+        self.setMinimumHeight(max(50, 24 * len(self.ed.tracks)))
+        self.update()
 
     def paintEvent(self, e):
         ed = self.ed
-        if not ed.m:
-            return
         p = G.QPainter(self)
-        dx = (self.width() - 4) / len(ed.m["pts"])
-        for i, t in enumerate(ed.tracks):
-            y = i * 23 + 2
-            left = t["start"]
-            color = "#266e63" if t is ed.current else "#35475e"
+        span = self.width() - 14
+        if self.layer is None or self.layer.size() != self.size():
+            self.layer = G.QPixmap(self.size())
+            self.layer.fill(G.QColor("#141619"))
+            brush = G.QPainter(self.layer)
+            for y in range(0, self.height(), 24):
+                brush.fillRect(7, y + 2, span, 20, G.QColor("#202329"))
+            dx = span / max(1, ed.slider.maximum())
+            for i, t in enumerate(ed.tracks):
+                y = i * 24 + 2
+                left = t["start"]
+                color = "#246a60" if t is ed.current else "#374b67"
+                brush.fillRect(
+                    round(left * dx) + 7,
+                    y,
+                    max(2, round((t["endExclusive"] - left) * dx)),
+                    20,
+                    G.QColor(color if t["enabled"] else "#444448"),
+                )
+                brush.setPen(G.QColor("#c7d8e7"))
+                marks = {
+                    round(int(k) * dx)
+                    for k in set(t["keys"]) | set(t["overrides"])
+                    if left <= int(k) < t["endExclusive"]
+                }
+                for x in marks:
+                    brush.drawText(x + 1, y + 15, "◆")
+                for x in {round(int(k) * dx) for k in t["review"]}:
+                    brush.fillRect(x + 6, y, 3, 20, G.QColor("#ffb05e"))
+            brush.end()
+        p.drawPixmap(0, 0, self.layer)
+        if ed.m:
             p.fillRect(
-                int(left * dx) + 2,
-                y,
-                max(2, int((t["endExclusive"] - left) * dx)),
-                19,
-                G.QColor(color if t["enabled"] else "#444448"),
+                round(ed.slider.value() * span / max(1, ed.slider.maximum())) + 6,
+                0,
+                2,
+                self.height(),
+                G.QColor("#67e9cc"),
             )
-            p.setPen(G.QColor("#c7d8e7"))
-            for k in set(t["keys"]) | set(t["overrides"]):
-                if left <= int(k) < t["endExclusive"]:
-                    p.drawText(int(int(k) * dx), y + 14, "◆")
-            p.setPen(G.QColor("#ffbc74"))
-            for k in t["review"]:
-                p.drawText(int(int(k) * dx) + 2, y + 14, "!")
-        p.fillRect(int(ed.n * dx) + 2, 0, 2, self.height(), G.QColor("#5deacb"))
 
     def mousePressEvent(self, e):
-        if self.ed.m:
-            self.ed.select(int(e.position().y() // 23))
-            self.ed.slider.setValue(
-                round((e.position().x() - 2) * len(self.ed.m["pts"]) / (self.width() - 4))
-            )
+        if self.ed.m and e.button() == C.Qt.LeftButton:
+            self.ed.select(int(e.position().y() // 24))
+            self.ed.slider.setSliderDown(True)
+            self.mouseMoveEvent(e)
+
+    def mouseMoveEvent(self, e):
+        s = self.ed.slider
+        if s.isSliderDown():
+            s.setValue(round((e.position().x() - 7) * s.maximum() / max(1, self.width() - 14)))
+
+    def mouseReleaseEvent(self, e):
+        self.mouseMoveEvent(e)
+        self.ed.slider.setSliderDown(False)
