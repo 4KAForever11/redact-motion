@@ -1,6 +1,6 @@
 # 第三方组件
 
-0.1.0 便携包由 PyInstaller 目录模式生成。Python 及各依赖版本见 requirements.lock。打包时复制可用的上游许可证到 licenses，另附 docs/licenses 中的 GPLv3 和 LGPLv3 文本。
+0.2.0 便携包由 PyInstaller 目录模式生成。Python 及各依赖版本见 requirements.lock。打包时复制可用的上游许可证到 licenses，另附 docs/licenses 中的 GPLv3 和 LGPLv3 文本。
 
 - CPython 3.11 使用 PSF License。源码见 https://github.com/python/cpython 。
 - PySide6 Essentials、Shiboken6、Qt 使用动态库。按 LGPLv3 选项构建和使用，可替换、调试和重新链接这些库。源码见 https://download.qt.io/official_releases/QtForPython/ 和 https://download.qt.io/official_releases/qt/ 。

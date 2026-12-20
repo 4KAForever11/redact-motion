@@ -6,6 +6,7 @@ from importlib import metadata
 from PySide6.QtGui import QGuiApplication, QImage, QPainter, QColor
 from PySide6.QtSvg import QSvgRenderer
 import av
+import tomllib
 
 root = Path(__file__).resolve().parents[1]
 os.chdir(root)
@@ -21,6 +22,20 @@ svg = QSvgRenderer(
 svg.render(p)
 p.end()
 logo.save("build/app.png")
+version = tomllib.loads(Path("pyproject.toml").read_text("utf-8"))["project"]["version"]
+numbers = tuple(int(n) for n in version.split(".")) + (0,)
+Path("build/version.txt").write_text(
+    f"""VSVersionInfo(
+  ffi=FixedFileInfo(filevers={numbers},prodvers={numbers},mask=63,flags=0,OS=0x40004,fileType=1,subtype=0,date=(0,0)),
+  kids=[StringFileInfo([StringTable('080404B0',[
+    StringStruct('ProductName','Redact Motion'),
+    StringStruct('FileDescription','Redact Motion 视频打码'),
+    StringStruct('FileVersion','{version}'),
+    StringStruct('ProductVersion','{version}'),
+    StringStruct('OriginalFilename','RedactMotion.exe')])]),
+    VarFileInfo([VarStruct('Translation',[2052,1200])])])""",
+    encoding="utf-8",
+)
 subprocess.run(
     [
         sys.executable,
@@ -33,6 +48,8 @@ subprocess.run(
         "src",
         "--icon",
         "build/app.png",
+        "--version-file",
+        "build/version.txt",
         "--name",
         "RedactMotion",
         "--log-level",
@@ -89,7 +106,7 @@ for f in ("README.md", "requirements.lock"):
     shutil.copy(f, out)
 (notices / "ffmpeg-build.json").write_text(json.dumps(av._core.library_meta, indent=2), "utf-8")
 archive = Path(
-    shutil.make_archive("dist/RedactMotion-0.1.0-win-x64", "zip", "dist", "RedactMotion")
+    shutil.make_archive(f"dist/RedactMotion-{version}-win-x64", "zip", "dist", "RedactMotion")
 )
 with archive.open("rb") as f:
     digest = hashlib.file_digest(f, "sha256").hexdigest()

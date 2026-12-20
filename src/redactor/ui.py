@@ -6,6 +6,8 @@ from .core import KINDS, SHAPES, MODES, INTERP, geometry, track, render, appendi
 from .canvas import Canvas, Timeline, icon
 from .media import frames, index
 from .jobs import Jobs
+from .preview import Decoder
+from .review import Review, pending
 from .detectors import required, weights
 from . import storage
 
@@ -91,7 +93,11 @@ class Editor(W.QWidget, Jobs):
         self.autosave.setSingleShot(True)
         self.autosave.timeout.connect(self.backup)
         self.resize(1240, 800)
-        self.m = self.frame = self.reader = None
+        self.m = self.frame = None
+        self.decoder = Decoder(self)
+        self.decoder.ready.connect(self.decoded)
+        self.playing = False
+        self.clock = C.QElapsedTimer()
         self.compare = self.syncing = False
         self.tracks = []
         self.sel = -1
@@ -211,6 +217,7 @@ class Editor(W.QWidget, Jobs):
             props.addWidget(w)
         self.single = W.QCheckBox("仅修当前帧")
         props.addWidget(self.single)
+        self.revert_frame = button(props, "恢复本帧原轨迹", self.clear_override)
         button(props, "添加关键帧", self.key, "diamond-plus")
         edit = row(props)
         button(edit, "拆分", self.split, "scissors")
@@ -223,7 +230,7 @@ class Editor(W.QWidget, Jobs):
         self.slider.setRange(0, 0)
         self.slider.valueChanged.connect(self.seek)
         self.slider.sliderPressed.connect(self.stop)
-        self.slider.setTracking(False)
+        self.slider.setTracking(True)
         layout.addWidget(self.slider)
         self.timeline = Timeline(self)
         area = scroll(self.timeline)
@@ -312,7 +319,10 @@ class Editor(W.QWidget, Jobs):
         self.m, self.tracks = m, tracks
         self.past.clear()
         self.future.clear()
-        self.reader = None
+        self.decoder.shutdown()
+        self.decoder.deleteLater()
+        self.decoder = Decoder(self)
+        self.decoder.ready.connect(self.decoded)
         self.sel = -1
         self.rev = data["revision"] if data else 0
         self.dirty = False
@@ -323,11 +333,14 @@ class Editor(W.QWidget, Jobs):
             self.audio.addItem(f"音轨 {i + 1} · {a['codec']}", i)
         self.audio.addItem("静音", -1)
         self.syncing = True
-        for w in [self.first, self.last, self.slider]:
-            w.setMaximum(len(m["pts"]) - 1)
+        with C.QSignalBlocker(self.slider):
+            for w in [self.first, self.last, self.slider]:
+                w.setMaximum(len(m["pts"]) - 1)
+            self.slider.setValue(0)
         self.syncing = False
-        self.slider.setValue(0)
-        self.seek(0)
+        self.canvas.setEnabled(True)
+        self.frame = next(frames(m, 0))
+        self.display(0)
         self.canvas.fit()
         self.select(0)
         self.setWindowTitle(Path(path).name + " · Redact Motion")
@@ -349,16 +362,25 @@ class Editor(W.QWidget, Jobs):
             return
         options = {}
         if kind == "text":
-            rules = {"全部文字": "all", "大陆手机": "phone", "邮箱": "email", "关键词": "literal"}
+            rules = {
+                "全部文字": "all",
+                "大陆手机": "phone",
+                "邮箱": "email",
+                "关键词": "literal",
+                "指定字段": "field",
+            }
             name, ok = W.QInputDialog.getItem(self, "文字扫描", "遮挡范围", list(rules), 0, False)
             if not ok:
                 return
             options["rule"] = rules[name]
-            if options["rule"] == "literal":
-                words, ok = W.QInputDialog.getMultiLineText(self, "匹配文字", "关键词（每行一项）")
+            if options["rule"] in ("literal", "field"):
+                title = (
+                    "字段标签（每行一项）" if options["rule"] == "field" else "关键词（每行一项）"
+                )
+                words, ok = W.QInputDialog.getMultiLineText(self, "匹配文字", title)
                 if not ok or not words.strip():
                     return
-                options["words"] = words.splitlines()
+                options["words"] = [line.strip() for line in words.splitlines() if line.strip()]
         self.launch("analyze", self.detected, m=self.m, kind=kind, options=options)
 
     def detected(self, ts):
@@ -482,7 +504,7 @@ class Editor(W.QWidget, Jobs):
             self.list.item(i).setHidden(filt not in ("all", t["kind"]) and not t.get(filt))
         self.list.setCurrentRow(self.sel)
         t = self.current
-        self.panel.setEnabled(bool(t))
+        self.panel.setEnabled(bool(t) and self.canvas.isEnabled())
         if t:
             for k, w in self.fields.items():
                 w.setEnabled(k in ("locked", "hidden") or not t["locked"])
@@ -497,6 +519,17 @@ class Editor(W.QWidget, Jobs):
         self.timeline.update()
         self.syncing = False
         self.preview()
+
+    def clear_override(self):
+        if not self.canvas.isEnabled():
+            return
+        t = self.current
+        k = str(self.n)
+        if t and not t["locked"] and k in t["overrides"]:
+            self.record()
+            del t["overrides"][k]
+            t["review"][k] = "单帧修正已撤回，请核对"
+            self.refresh()
 
     def add(self, xy):
         self.record()
@@ -527,6 +560,8 @@ class Editor(W.QWidget, Jobs):
         self.refresh()
 
     def key(self, xy=None):
+        if not self.canvas.isEnabled():
+            return
         t = self.current
         if not t or t["locked"]:
             return
@@ -536,9 +571,13 @@ class Editor(W.QWidget, Jobs):
         self.record()
         group = "overrides" if self.single.isChecked() or str(self.n) in t["overrides"] else "keys"
         t[group][str(self.n)] = xy or p.tolist()
+        if str(self.n) in t.get("reviewed", {}):
+            t["review"][str(self.n)] = "已确认的遮挡发生变化，请核对"
         self.refresh()
 
     def split(self):
+        if not self.canvas.isEnabled():
+            return
         t = self.current
         if not t or t["locked"] or not t["start"] < self.n < t["endExclusive"]:
             return
@@ -562,36 +601,78 @@ class Editor(W.QWidget, Jobs):
             self.select(-1)
 
     def review(self):
-        risks = sorted(
-            (int(k), i, v) for i, t in enumerate(self.tracks) for k, v in t["review"].items()
-        )
+        risks = pending(self.tracks)
         if not risks:
             self.status.setText("没有待复核项，仍需检查漏检")
             return
         n, i, why = next((r for r in risks if r[0] >= self.n), risks[0])
         self.stop()
-        self.slider.setValue(n)
+        if n != self.n or self.slider.value() != self.n:
+            self.canvas.reset()
+            self.decoder.serial += 1
+            self.canvas.setEnabled(True)
+            try:
+                self.frame = next(frames(self.m, n))
+            except Exception as e:
+                with C.QSignalBlocker(self.slider):
+                    self.slider.setValue(self.n)
+                return self.warn(e)
+            with C.QSignalBlocker(self.slider):
+                self.slider.setValue(n)
+            self.display(n)
         self.select(i)
-        if self.ask(f"第 {n} 帧 · {why}。已检查并确认此项？"):
+        t = self.current
+        try:
+            dialog = Review(self, n, i, why, len(risks))
+            action = dialog.exec()
+            dialog.deleteLater()
+        except Exception as e:
+            return self.warn(e)
+        if self.current is not t or self.n != n:
+            return
+        if action == 2 and not t["locked"]:
+            self.single.setChecked(True)
+            self.canvas.setFocus()
+            return
+        if action == 3:
+            if t["locked"] or not self.ask(f"第 {n} 帧将不再应用当前轨迹的遮挡，确认排除？"):
+                return
+        if action in (1, 3):
             self.record()
-            del self.current["review"][str(n)]
+            if action == 3:
+                t["overrides"][str(n)] = None
+            t["review"].pop(str(n), None)
+            t.setdefault("reviewed", {})[str(n)] = {
+                "reason": why,
+                "action": "exclude" if action == 3 else "confirm",
+            }
+            self.status.setText(f"剩余 {len(pending(self.tracks))} 项待复核")
             self.refresh()
 
     def seek(self, n):
-        if not self.m:
+        if self.m:
+            self.canvas.reset()
+            self.canvas.setEnabled(False)
+            self.panel.setEnabled(False)
+            self.decoder.request(self.m, n)
+
+    def decoded(self, token, frame, error):
+        if self.sender() is not self.decoder or token != self.decoder.serial:
             return
-        self.canvas.reset()
-        try:
-            if self.reader is None or n != self.n + 1:
-                self.reader = frames(self.m, n)
-            self.frame = next(self.reader)
-        except Exception as e:
+        self.canvas.setEnabled(True)
+        self.panel.setEnabled(bool(self.current))
+        if error:
             self.stop()
-            self.reader = None
             with C.QSignalBlocker(self.slider):
                 self.slider.setValue(self.n)
-            self.warn(e)
+            self.warn(error)
             return
+        self.frame = frame
+        self.display(self.slider.value())
+        if self.playing:
+            self.schedule()
+
+    def display(self, n):
         self.n = n
         self.timeline.update()
         m = self.m
@@ -602,6 +683,9 @@ class Editor(W.QWidget, Jobs):
         self.preview()
 
     def preview(self):
+        self.revert_frame.setVisible(
+            bool(self.current and str(self.n) in self.current["overrides"])
+        )
         if self.m and self.frame is not None:
             self.canvas.show_frame(
                 self.frame
@@ -619,30 +703,38 @@ class Editor(W.QWidget, Jobs):
         return super().event(e)
 
     def stop(self):
+        self.playing = False
         self.timer.stop()
         self.playbtn.setIcon(icon("play"))
 
     def step(self, d):
         self.stop()
-        self.slider.setValue(self.n + d)
+        self.slider.setValue(self.slider.value() + d)
 
     def play(self):
         if not self.m:
             return
-        if self.timer.isActive():
+        if self.playing:
             return self.stop()
-        if self.n == self.slider.maximum():
-            self.slider.setValue(0)
+        self.playing = True
         self.playbtn.setIcon(icon("pause"))
-        self.advance()
+        self.clock.start()
+        self.start_n = 0 if self.n == self.slider.maximum() else self.n
+        if self.start_n != self.n:
+            self.slider.setValue(0)
+        else:
+            self.schedule()
 
-    def advance(self):
+    def schedule(self):
         if self.n >= self.slider.maximum():
             return self.stop()
         m = self.m
-        dt = (m["pts"][self.n + 1] - m["pts"][self.n]) * m["timeBase"][0] / m["timeBase"][1]
-        self.slider.setValue(self.n + 1)
-        self.timer.start(max(1, int(1000 * dt)))
+        dt = (m["pts"][self.n + 1] - m["pts"][self.start_n]) * m["timeBase"][0] / m["timeBase"][1]
+        self.timer.start(max(1, round(1000 * dt) - self.clock.elapsed()))
+
+    def advance(self):
+        if self.playing:
+            self.slider.setValue(self.n + 1)
 
     def keyPressEvent(self, e):
         if isinstance(self.focusWidget(), (W.QLineEdit, W.QSpinBox)):
@@ -657,6 +749,8 @@ class Editor(W.QWidget, Jobs):
             C.Qt.Key_Escape: self.canvas.reset,
         }
         if e.key() in actions:
+            if not self.canvas.isEnabled() and e.key() in (C.Qt.Key_I, C.Qt.Key_O, C.Qt.Key_K):
+                return
             actions[e.key()]()
         else:
             super().keyPressEvent(e)
@@ -665,8 +759,9 @@ class Editor(W.QWidget, Jobs):
         self.stop()
         if not self.m:
             return
-        if self.strict.isChecked() and any(
-            t["enabled"] and (t["review"] or t["mode"] in ("blur", "mosaic")) for t in self.tracks
+        if self.strict.isChecked() and (
+            pending(self.tracks)
+            or any(t["enabled"] and t["mode"] in ("blur", "mosaic") for t in self.tracks)
         ):
             return self.warn("高隐私导出需要完成复核并使用纯色或合成格纹")
         if not self.strict.isChecked() and not self.ask("弱效果或未复核区域可能泄露信息，仍导出？"):
@@ -702,6 +797,7 @@ class Editor(W.QWidget, Jobs):
         else:
             self.clear_backup()
             self.stop()
+            self.decoder.shutdown()
 
 
 def main():

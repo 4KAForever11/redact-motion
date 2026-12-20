@@ -12,23 +12,45 @@ def overlap(a, b):
     return inter / max(1, area(a[1] - a[0]) + area(b[1] - b[0]) - inter)
 
 
+def prediction(t, n, pts):
+    # Only measured points determine velocity. A wider fallback box must not feed back.
+    last = int(next(reversed(t["keys"])))
+    anchor = np.array(t["keys"][str(last)], float)
+    pred = anchor.copy()
+    if str(last - 1) in t["keys"]:
+        velocity = (anchor - np.array(t["keys"][str(last - 1)])) / (pts[last] - pts[last - 1])
+        pred += velocity * (pts[n] - pts[last])
+    return pred, anchor
+
+
+def matches(cost, items):
+    available = list(range(len(cost)))
+    for high in (True, False):
+        columns = [j for j, (_, score) in enumerate(items) if (score >= 0.6) == high]
+        if not available or not columns:
+            continue
+        subset = cost[np.ix_(available, columns)]
+        pairs = linear_sum_assignment(np.where(subset > 0.75, 10.0, subset))
+        used = set()
+        for r, c in zip(*pairs):
+            if subset[r, c] <= 0.75:
+                used.add(available[r])
+                yield available[r], columns[c]
+        available = [i for i in available if i not in used]
+
+
 def associate(active, items, n, kind, pts):
     results = []
     cost = np.ones((len(active), len(items)))
     for i, t in enumerate(active):
-        prev = np.array(t["keys"][str(n - 1)])
-        if str(n - 2) in t["keys"]:
-            velocity = (prev - np.array(t["keys"][str(n - 2)])) / (pts[n - 1] - pts[n - 2])
-            prev += velocity * (pts[n] - pts[n - 1])
+        prev, _ = prediction(t, n, pts)
         size = np.linalg.norm(prev[1] - prev[0])
         for j, (rect, score) in enumerate(items):
             d = np.linalg.norm(rect.mean(0) - prev.mean(0)) / max(1, size)
             diff = abs(size - np.linalg.norm(rect[1] - rect[0])) / max(size, 1)
             cost[i, j] = 0.65 * (1 - overlap(prev, rect)) + 0.25 * min(1, d) + 0.1 * min(1, diff)
     used = set()
-    for i, j in zip(*linear_sum_assignment(cost)):
-        if cost[i, j] > 0.75:
-            continue
+    for i, j in matches(cost, items):
         t = active[i]
         rect, score = items[j]
         if (
@@ -38,6 +60,14 @@ def associate(active, items, n, kind, pts):
             or score < 0.6
         ):
             t["review"][str(n)] = "交叉、低置信度或位置跳变"
+        last = int(next(reversed(t["keys"])))
+        if last < n - 1:
+            for k in range(last + 1, n):
+                pending = np.array(t["samples"][str(k)])
+                t["samples"][str(k)] = np.stack(
+                    [np.minimum(pending[0], rect[0]), np.maximum(pending[1], rect[1])]
+                ).tolist()
+            t["review"][str(n)] = "重新检测到目标，请确认关联"
         t["keys"][str(n)] = rect.tolist()
         t["endExclusive"] = n + 1
         results.append(t)
@@ -51,6 +81,33 @@ def associate(active, items, n, kind, pts):
     return results
 
 
+def advance_tracks(active, items, n, kind, media, cut):
+    pts = media["pts"]
+    new = associate([] if cut else active, items, n, kind, pts)
+    matched = {t["id"] for t in new}
+    numerator, denominator = media["timeBase"]
+    for t in active:
+        if t["id"] in matched:
+            continue
+        last = int(next(reversed(t["keys"])))
+        elapsed = (pts[n] - pts[last]) * numerator / denominator
+        if cut or n - last > 3 or elapsed > 0.15:
+            t["review"][str(n - 1)] = "切镜或跟丢，请检查目标末帧及后续画面"
+            continue
+        predicted, anchor = prediction(t, n, pts)
+        size = np.maximum(anchor[1] - anchor[0], 1)
+        delta = np.clip(predicted - anchor, -size * 1.5, size * 1.5)
+        pad = np.maximum(3, size * 0.08 * (n - last))
+        region = np.stack(
+            [anchor[0] + np.minimum(0, delta[0]) - pad, anchor[1] + np.maximum(0, delta[1]) + pad]
+        )
+        t["samples"][str(n)] = region.tolist()
+        t["endExclusive"] = n + 1
+        t["review"][str(n)] = "暂时漏检，已扩大遮挡，请核对位置"
+        new.append(t)
+    return new
+
+
 def analyze(m, kind, progress, options):
     detector = Detector(kind, options)
     all_tracks = []
@@ -61,11 +118,7 @@ def analyze(m, kind, progress, options):
         cut = prev is not None and cv.absdiff(thumb, prev).mean() > 38
         prev = thumb
         items = detector.detect(image)
-        new = associate([] if cut else active, items, n, kind, m["pts"])
-        ids = {t["id"] for t in new}
-        for t in active:
-            if t["id"] not in ids:
-                t["review"][str(n - 1)] = "检查目标末帧和后续漏检"
+        new = advance_tracks(active, items, n, kind, m, cut)
         all_tracks.extend(t for t in new if t["start"] == n)
         active = new
         progress("分析", n + 1, len(m["pts"]))

@@ -15,6 +15,16 @@ def test_editor(tmp_path, qtbot):
     qtbot.mousePress(view, Qt.LeftButton, pos=center - QPoint(40, 40))
     qtbot.mouseRelease(view, Qt.LeftButton, pos=center + QPoint(40, 40))
     assert len(w.tracks) == 1
+    x, y = w.tracks[0]["keys"]["0"][0]
+    scale = w.canvas.transform().m11()
+    assert abs(x - (80 - 40 / scale)) < 1 and abs(y - (48 - 40 / scale)) < 1
+    w.canvas.scale(2, 2)
+    w.canvas.centerOn(x, y)
+    pt = w.canvas.mapFromScene(x, y)
+    qtbot.mousePress(view, Qt.LeftButton, pos=pt)
+    qtbot.mouseRelease(view, Qt.LeftButton, pos=pt + QPoint(20, 10))
+    a, b = w.tracks[0]["keys"]["0"][0]
+    assert abs(a - x - 10 / scale) < 1 and abs(b - y - 5 / scale) < 1
     w.last.setValue(4)
     assert w.tracks[0]["endExclusive"] == 5
     w.undo()
@@ -22,6 +32,7 @@ def test_editor(tmp_path, qtbot):
     w.redo()
     assert w.last.value() == 4
     w.slider.setValue(2)
+    qtbot.waitUntil(lambda: w.n == 2)
     w.split()
     assert len(w.tracks) == 2
     w.fields["locked"].click()
@@ -64,3 +75,21 @@ def test_autosave(tmp_path, qtbot):
     assert b.tracks == w.tracks
     w.clear_backup()
     assert not w.recovery.exists()
+
+
+def test_scrub_and_play(tmp_path, qtbot):
+    w = Editor()
+    qtbot.addWidget(w)
+    errors = []
+    w.warn = lambda message: errors.append(message)
+    w.open(sample(tmp_path / "preview.mp4", count=50))
+    for n in [38, 1, 10, 2, 45, 26, 8, 36, 24]:
+        w.slider.setValue(n)
+    qtbot.waitUntil(lambda: w.n == 24)
+    assert w.frame[50, 24].max() < 25
+    w.play()
+    qtbot.waitUntil(lambda: w.n == 49 and not w.playing)
+    w.step(-1)
+    qtbot.waitUntil(lambda: w.n == 48)
+    assert w.frame[50, 48].max() < 25
+    assert not errors

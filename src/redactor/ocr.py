@@ -67,19 +67,55 @@ class Text:
             else:
                 text, score = self.read(img[t:bottom, l:right])
                 lines.append((rect, text, score))
-        lines.sort(key=lambda item: tuple(item[0][0, ::-1]))
-        keep = set()
-        for i, (_, text, score) in enumerate(lines):
-            if self.rule == "all" or score < 0.75 or match(text, self.rule, self.words):
-                keep.add(i)
-            elif (
-                i + 1 < len(lines)
-                and not match(lines[i + 1][1], self.rule, self.words)
-                and match(text + lines[i + 1][1], self.rule, self.words)
-            ):
-                keep.update([i, i + 1])
-        return [
-            (r, max(0.01, s) if s >= 0.75 else 0.35)
-            for i, (r, _, s) in enumerate(lines)
-            if i in keep
-        ]
+        return select_lines(lines, self.rule, self.words)
+
+
+def select_lines(lines, rule, words):
+    # Group small vertical offsets into reading rows before matching split fields.
+    rows = []
+    for line in sorted(lines, key=lambda x: x[0][:, 1].mean()):
+        rect = line[0]
+        center = rect[:, 1].mean()
+        if not rows or center - rows[-1][0] > 0.5 * (rect[1, 1] - rect[0, 1]):
+            rows.append((center, []))
+        rows[-1][1].append(line)
+    lines = [line for _, row in rows for line in sorted(row, key=lambda x: x[0][0, 0])]
+    keep = set()
+    for i, (rect, text, score) in enumerate(lines):
+        if rule == "all" or score < 0.75:
+            keep.add(i)
+        if rule == "all":
+            continue
+        if match(text, rule, words):
+            keep.add(i)
+            if rule == "field":
+                # Cover the label as well when it shares a box with the value.
+                (l, t), (r, b) = rect
+                height = max(1, b - t)
+                for j, (other, _, _) in enumerate(lines):
+                    (x, y), (end, bottom) = other
+                    beside = (
+                        x >= r - height * 0.25 and abs((y + bottom - t - b) / 2) < 0.55 * height
+                    )
+                    below = (
+                        y >= b - 0.35 * height
+                        and y <= b + 1.5 * height
+                        and end >= l - height
+                        and x <= r + 3 * height
+                    )
+                    if beside or below:
+                        keep.add(j)
+            continue
+        combined = text
+        for j in range(i + 1, min(i + 5, len(lines))):
+            if match(lines[j][1], rule, words):
+                break
+            combined += lines[j][1]
+            if match(combined, rule, words):
+                keep.update(range(i, j + 1))
+                break
+    return [
+        (r, s if s >= 0.75 and rule != "field" else 0.35)
+        for i, (r, _, s) in enumerate(lines)
+        if i in keep
+    ]
