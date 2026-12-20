@@ -2,6 +2,12 @@
 
 Windows x64 简体中文视频打码工具。适合在本机框选人脸、车牌、文字或其他区域，调整轨迹后另存 H.264 MP4。当前为 0.3.0 预览版。
 
+## 打码效果演示
+
+[![Redact Motion 视频打码效果循环预览](docs/redacted-preview.webp)](https://github.com/4KAForever11/redact-motion/releases/download/v0.3.0/redacted.mp4)
+
+[下载完整演示视频](https://github.com/4KAForever11/redact-motion/releases/download/v0.3.0/redacted.mp4)（MP4，4K，60 fps，约 19.5 秒，133 MiB）
+
 ## 开始使用
 
 从 [GitHub Releases](https://github.com/4KAForever11/redact-motion/releases) 下载 win-x64.zip。完整解压，保留同目录的 _internal，再运行 RedactMotion.exe。便携版无需安装 Python 或单独安装 FFmpeg。未进行代码签名。
