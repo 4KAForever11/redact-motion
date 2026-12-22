@@ -1,6 +1,7 @@
 import hashlib
 import os
 import tempfile
+from time import perf_counter
 from fractions import Fraction
 from pathlib import Path
 import av
@@ -165,12 +166,80 @@ def audio_check(path, m, i):
             raise ValueError("输出音轨为空")
 
 
-def export(m, tracks, target, audio=0, progress=lambda *a: None):
+HARDWARE = ("h264_nvenc", "h264_qsv", "h264_amf", "h264_mf")
+ENCODERS = {
+    "h264_nvenc": ("NVENC", "yuv420p", {"preset": "p4", "rc": "constqp", "qp": "16"}),
+    "h264_qsv": ("Intel QSV", "nv12", {"global_quality": "16"}),
+    "h264_amf": ("AMD AMF", "nv12", {"rc": "cqp", "qp_i": "16", "qp_p": "17"}),
+    "h264_mf": (
+        "Windows MF",
+        "nv12",
+        {"hw_encoding": "1", "rate_control": "quality", "quality": "90"},
+    ),
+    "libx264": ("CPU", "yuv420p", {"crf": "15", "preset": "veryfast"}),
+}
+
+
+def benchmark(m, encoder):
+    # Feed both encoders the same source segment and drain delayed packets.
+    # No sample packets are written to disk.
+    _, fmt, options = ENCODERS[encoder]
+    ctx = av.CodecContext.create(encoder, "w")
+    ctx.width, ctx.height = m["width"], m["height"]
+    ctx.time_base = Fraction(*m["timeBase"])
+    ctx.pix_fmt = fmt
+    ctx.options = options.copy()
+    ctx.max_b_frames = 0
+    count = 0
+    with av.open(m["path"]) as src:
+        v = video(src)
+        ctx.framerate = v.average_rate or Fraction(30)
+        ctx.open()
+        start = perf_counter()
+        for i, f in enumerate(src.decode(v)):
+            vf = paint(f, [], i, m["pts"])
+            vf.pts = f.pts - m["pts"][0]
+            vf.time_base = ctx.time_base
+            count += len(ctx.encode(vf))
+            if i == 23:
+                break
+        count += len(ctx.encode(None))
+        if count != min(24, len(m["pts"])):
+            raise ValueError("编码器测试帧数不符")
+        return perf_counter() - start
+
+
+def export(m, tracks, target, audio=0, progress=lambda *a: None, gpu=False):
     protect(target, m["path"])
     if digest(m["path"]) != m["fingerprint"]:
         raise ValueError("源视频已改变")
     if not any(t["enabled"] for t in tracks):
         raise ValueError("请先添加有效遮挡")
+    cpu_label = "CPU 回退" if gpu else "CPU"
+    if gpu:
+        for encoder in HARDWARE:
+            if encoder not in av.codecs_available or encoder not in ENCODERS:
+                continue
+            label = "GPU · " + ENCODERS[encoder][0]
+            progress("尝试 " + label, 0, len(m["pts"]))
+            try:
+                if gpu == "auto":
+                    elapsed = benchmark(m, encoder)
+                    progress("编码自动测速 · CPU", 0, len(m["pts"]))
+                    if benchmark(m, "libx264") <= elapsed:
+                        cpu_label = "CPU"
+                        break
+                return encode_file(m, tracks, target, audio, progress, encoder, label)
+            except InterruptedError:
+                raise
+            except (av.FFmpegError, ValueError, KeyError):
+                if digest(m["path"]) != m["fingerprint"]:
+                    raise ValueError("导出期间原片已改变")
+    return encode_file(m, tracks, target, audio, progress, "libx264", cpu_label)
+
+
+def encode_file(m, tracks, target, audio, progress, encoder, label):
+    _, pixel_format, settings = ENCODERS[encoder]
     fd, tmp = tempfile.mkstemp(dir=Path(target).parent, suffix=".partial.mp4")
     os.close(fd)
     try:
@@ -184,12 +253,10 @@ def export(m, tracks, target, audio=0, progress=lambda *a: None):
             ) as out,
         ):
             v = video(src)
-            dst = out.add_stream(
-                "libx264", rate=v.average_rate or 30, options={"crf": "15", "preset": "veryfast"}
-            )
+            dst = out.add_stream(encoder, rate=v.average_rate or 30, options=settings.copy())
             dst.width = m["width"]
             dst.height = m["height"]
-            dst.pix_fmt = "yuv420p"
+            dst.pix_fmt = pixel_format
             direct = all(t["mode"] in ("solid", "synthetic") or not t["enabled"] for t in tracks)
             if direct:
                 for attr in ("color_range", "color_trc", "color_primaries", "colorspace"):
@@ -245,7 +312,7 @@ def export(m, tracks, target, audio=0, progress=lambda *a: None):
                     vf.time_base = tb
                     mux(dst.encode(vf))
                     n += 1
-                    progress("编码", n, len(pts))
+                    progress(f"编码 · {label}", n, len(pts))
             mux(dst.encode(None))
             if a and not copy:
                 for x in resampler.resample(None):

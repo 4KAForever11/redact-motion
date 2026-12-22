@@ -40,6 +40,12 @@ with tempfile.TemporaryDirectory() as d:
             r.stderr,
         )
         print(op, events[-1]["event"])
+        if op in ("analyze", "export"):
+            stages = [x["stage"] for x in events if x["event"] == "progress"]
+            print(list(dict.fromkeys(stages)))
+            if op == "analyze" and os.environ.get("REDACT_REQUIRE_GPU"):
+                assert any("DirectML" in s and "GPU" in s for s in stages)
+                assert all("CPU" not in s for s in stages)
         return json.loads(result.read_text("utf-8"))
 
     cache = Proxies()
@@ -51,9 +57,9 @@ with tempfile.TemporaryDirectory() as d:
     t["keys"].update({"3": [[15, 10], [65, 60]], "5": [[12, 12], [62, 62]]})
     t["interpolation"] = "pchip"
     assert run("track", m=m, t=t, n=1, d=1, gpu=True)["review"]
-    run("export", m=m, tracks=[t], target=str(dst))
+    run("export", m=m, tracks=[t], target=str(dst), gpu=True)
     assert [i for i, f in enumerate(frames(index(dst))) if f[30, 30].max() < 30] == [1, 2, 3, 4, 5]
     if "REDACT_MODELS" in env:
         for kind in ("face", "plate", "text"):
-            run("analyze", m=m, kind=kind, options={"rule": "all"})
+            run("analyze", m=m, kind=kind, options={"rule": "literal", "words": ["TEST"]}, gpu=True)
     print("PASS frozen worker")

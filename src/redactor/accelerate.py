@@ -29,7 +29,7 @@ def faster_on_gpu(operation):
 
     try:
         return measure(True) < measure(False)
-    except (cv.error, RuntimeError):
+    except Exception:
         return False
 
 

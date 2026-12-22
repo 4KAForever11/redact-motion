@@ -54,12 +54,62 @@ def install(kind, progress):
         tmp.replace(path)
 
 
-def session(key):
+def session(key, gpu=False):
     import onnxruntime as ort
 
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 4
-    return ort.InferenceSession(weights(key), opts, providers=["CPUExecutionProvider"])
+    providers = ["CPUExecutionProvider"]
+    data = weights(key)
+    if gpu:
+        if "DmlExecutionProvider" not in ort.get_available_providers():
+            raise RuntimeError("DirectML 不可用")
+        providers.insert(0, "DmlExecutionProvider")
+        opts.enable_mem_pattern = False
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.log_severity_level = 3
+        if key == "face":
+            import onnx
+
+            # Match FaceDetectorYN's 960px input without changing the pinned model on disk.
+            model = onnx.load_model_from_string(data)
+            graph = model.graph
+            graph.ClearField("value_info")
+            for i in (2, 3):
+                graph.input[0].type.tensor_type.shape.dim[i].dim_value = 960
+            for output in graph.output:
+                stride = int(output.name.split("_")[-1])
+                output.type.tensor_type.shape.dim[1].dim_value = (960 // stride) ** 2
+            data = model.SerializeToString()
+    result = ort.InferenceSession(data, opts, providers=providers)
+    if gpu:
+        if result.get_providers()[0] != providers[0]:
+            raise RuntimeError("DirectML 初始化失败")
+        result.disable_fallback()
+    return result
+
+
+def yunet(model, buf):
+    outputs = model.run(
+        None, {model.get_inputs()[0].name: np.float32(buf.transpose(2, 0, 1)[None])}
+    )
+    heads = {o.name: x[0] for o, x in zip(model.get_outputs(), outputs)}
+    boxes, scores = [], []
+    for stride in (8, 16, 32):
+        cls = heads[f"cls_{stride}"].ravel().clip(0, 1)
+        obj = heads[f"obj_{stride}"].ravel().clip(0, 1)
+        score = np.sqrt(cls * obj)
+        ids = np.flatnonzero(score >= 0.65)
+        if not len(ids):
+            continue
+        rows, cols = np.divmod(ids, buf.shape[1] // stride)
+        raw = heads[f"bbox_{stride}"][ids]
+        center = (raw[:, :2] + np.column_stack((cols, rows))) * stride
+        size = np.exp(raw[:, 2:]) * stride
+        boxes.extend(np.column_stack((center - size / 2, size)).tolist())
+        scores.extend(score[ids].tolist())
+    keep = cv.dnn.NMSBoxes(boxes, scores, 0.65, 0.3, top_k=5000)
+    return [(*boxes[i], scores[i]) for i in keep]
 
 
 def infer(model, x):
@@ -80,9 +130,10 @@ def tiles(w, h):
 
 
 class Detector:
-    def __init__(self, kind, options):
+    def __init__(self, kind, options, gpu=False):
         self.kind = kind
-        if kind == "face":
+        self.gpu = gpu
+        if kind == "face" and not gpu:
             self.model = cv.FaceDetectorYN.create(
                 "onnx",
                 np.frombuffer(weights("face"), np.uint8),
@@ -91,12 +142,12 @@ class Detector:
                 0.65,
                 0.3,
             )
-        elif kind == "plate":
-            self.model = session(kind)
+        elif kind in ("plate", "face"):
+            self.model = session(kind, gpu)
         else:
             from .ocr import Text
 
-            self.model = Text(options)
+            self.model = Text(options, gpu)
 
     def local(self, image):
         h, w = image.shape[:2]
@@ -114,8 +165,11 @@ class Detector:
                 if score >= 0.35:
                     out.append(((np.array([[l, t], [r, b]]) - [x, y]) / scale, float(score)))
         else:
-            self.model.setInputSize((side, side))
-            faces = self.model.detect(buf)[1]
+            if self.gpu:
+                faces = yunet(self.model, buf)
+            else:
+                self.model.setInputSize((side, side))
+                faces = self.model.detect(buf)[1]
             if faces is not None:
                 for l, t, a, b, *rest in faces:
                     rect = np.array([[l - 0.15 * a, t - 0.25 * b], [l + 1.15 * a, t + 1.15 * b]])

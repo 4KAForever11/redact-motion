@@ -73,6 +73,8 @@ subprocess.run(
     check=True,
 )
 out = Path("dist/RedactMotion")
+if not (out / "_internal" / "onnxruntime" / "capi" / "DirectML.dll").is_file():
+    raise RuntimeError("DirectML.dll is missing from the portable build")
 notices = out / "licenses"
 notices.mkdir(exist_ok=True)
 for name in [
@@ -82,7 +84,11 @@ for name in [
     "PySide6-Essentials",
     "shiboken6",
     "opencv-python-headless",
-    "onnxruntime",
+    "onnxruntime-directml",
+    "onnx",
+    "ml-dtypes",
+    "sympy",
+    "mpmath",
     "packaging",
     "flatbuffers",
     "protobuf",

@@ -109,8 +109,19 @@ def advance_tracks(active, items, n, kind, media, cut):
     return new
 
 
-def analyze(m, kind, progress, options):
-    detector = Detector(kind, options)
+def analyze(m, kind, progress, options, gpu=False):
+    total = len(m["pts"])
+    stage = "CPU"
+    detector = None
+    if gpu:
+        progress("初始化 DirectML", 0, total)
+        try:
+            detector = Detector(kind, options, gpu=True)
+            stage = "GPU · DirectML"
+        except Exception:
+            stage = "CPU 回退"
+    if detector is None:
+        detector = Detector(kind, options)
     all_tracks = []
     active = []
     prev = None
@@ -118,11 +129,26 @@ def analyze(m, kind, progress, options):
         thumb = cv.resize(image, (64, 36), interpolation=cv.INTER_AREA)
         cut = prev is not None and cv.absdiff(thumb, prev).mean() > 38
         prev = thumb
-        items = detector.detect(image)
+        if n == 0 and gpu == "auto" and detector.gpu:
+            progress("扫描 · 自动测速", 0, total)
+            cpu = Detector(kind, options)
+            if not faster_on_gpu(lambda use: (detector if use else cpu).local(image)):
+                detector = cpu
+                stage = "CPU"
+            del cpu
+        try:
+            items = detector.detect(image)
+        except Exception:
+            if not detector.gpu:
+                raise
+            # Retry the same input before advancing any tracks.
+            detector = Detector(kind, options)
+            stage = "CPU 回退"
+            items = detector.detect(image)
         new = advance_tracks(active, items, n, kind, m, cut)
         all_tracks.extend(t for t in new if t["start"] == n)
         active = new
-        progress("分析", n + 1, len(m["pts"]))
+        progress(f"扫描 · {stage}", n + 1, total)
     return all_tracks
 
 

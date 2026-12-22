@@ -273,7 +273,9 @@ class Editor(W.QWidget, Jobs):
         self.cancelbtn.hide()
         self.accel = combo({"auto": "自动测速", True: "GPU 优先", False: "仅 CPU"})
         self.accel.currentIndexChanged.connect(self.backend_changed)
-        self.accel.setToolTip("OpenCL 加速遮挡合成和双向光流追踪")
+        self.accel.setToolTip(
+            "预览和追踪使用 OpenCL，完整扫描使用 DirectML，导出使用 H.264 硬件编码"
+        )
         self.device_label = label("", "muted")
         bottom.addWidget(self.device_label)
         bottom.addWidget(self.accel)
@@ -442,7 +444,14 @@ class Editor(W.QWidget, Jobs):
                 if not ok or not words.strip():
                     return
                 options["words"] = [line.strip() for line in words.splitlines() if line.strip()]
-        self.launch("analyze", self.detected, m=self.m, kind=kind, options=options)
+        self.launch(
+            "analyze",
+            self.detected,
+            m=self.m,
+            kind=kind,
+            options=options,
+            gpu=self.accel.currentData(),
+        )
 
     def detected(self, ts):
         if not ts:
@@ -729,7 +738,7 @@ class Editor(W.QWidget, Jobs):
     def backend_changed(self, request=True):
         gpu = self.accel.currentData()
         desc = (self.device_name or "CPU 回退") if gpu and self.device_name is not None else ""
-        self.device_label.setText(desc)
+        self.device_label.setText(f"预览 · {desc}" if desc else "")
         if request is not False and self.m:
             self.seek(self.slider.value())
 
@@ -916,6 +925,7 @@ class Editor(W.QWidget, Jobs):
                 m=self.m,
                 tracks=self.tracks,
                 target=path,
+                gpu=self.accel.currentData(),
                 audio=self.audio.currentData(),
             )
 

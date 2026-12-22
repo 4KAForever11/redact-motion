@@ -17,6 +17,7 @@ class Jobs:
         self.job = dict(op=op, jobId=uuid.uuid4().hex, revision=self.rev, output=str(self.output))
         self.callback = callback
         self.result = {}
+        self.last_backend = ""
         p.readyReadStandardOutput.connect(self.events)
         p.finished.connect(self.finished)
         p.readyReadStandardError.connect(lambda: p.readAllStandardError())
@@ -51,6 +52,8 @@ class Jobs:
                 continue
             self.result = r
             if r["event"] == "progress":
+                if r["stage"].startswith(("编码 · ", "扫描 · ")) and "测速" not in r["stage"]:
+                    self.last_backend = r["stage"].split(" · ", 1)[1]
                 self.status.setText(
                     f"{r['stage']}   ·   {r['doneFrames']} / {r['totalFrames'] or '?'}"
                 )
@@ -73,6 +76,8 @@ class Jobs:
                 self.status.setText("编辑版本已变更，未应用旧结果")
             else:
                 self.callback(json.loads(self.output.read_text("utf-8")))
+                if self.last_backend:
+                    self.status.setText(self.status.text() + "  ·  " + self.last_backend)
         except Exception as e:
             self.warn(e)
         finally:

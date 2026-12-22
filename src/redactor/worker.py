@@ -39,12 +39,14 @@ def run():
         dst.flush()
 
     last = 0
+    last_stage = None
 
     def progress(stage, done, total):
-        nonlocal last
+        nonlocal last, last_stage
         if stop.is_set():
             raise InterruptedError
-        if time.monotonic() - last > 0.12 or done == total:
+        if stage != last_stage or time.monotonic() - last > 0.12 or done == total:
+            last_stage = stage
             send("progress", stage=stage, doneFrames=done, totalFrames=total)
             last = time.monotonic()
 

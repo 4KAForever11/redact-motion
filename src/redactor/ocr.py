@@ -15,12 +15,12 @@ def match(text, rule, words):
 
 
 class Text:
-    def __init__(self, options):
+    def __init__(self, options, gpu=False):
         self.rule = options.get("rule", "all")
         self.words = options.get("words", [])
-        self.det = session("det")
+        self.det = session("det", gpu)
         if self.rule != "all":
-            self.rec = session("rec")
+            self.rec = session("rec", gpu)
             self.chars = (
                 [""]
                 + self.rec.get_modelmeta().custom_metadata_map["character"].splitlines()
