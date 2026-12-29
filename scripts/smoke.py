@@ -53,6 +53,13 @@ with tempfile.TemporaryDirectory() as d:
     cache.stride, cache.entries = m.pop("proxyIndex")
     assert cache.read(5, 0)[1][50, 5].max() < 25
     cache.close()
+    positions = [10, 2, 11, 0]
+    decoded = run("decode", m=m, positions=positions)
+    print("Hardware decoder:", decoded["backend"])
+    if os.environ.get("REDACT_REQUIRE_GPU"):
+        assert decoded["backend"]
+    if decoded["backend"]:
+        assert decoded["pts"] == [m["pts"][i] for i in positions]
     t = track("custom", "rect", [[10, 10], [60, 60]], 1, 6)
     t["keys"].update({"3": [[15, 10], [65, 60]], "5": [[12, 12], [62, 62]]})
     t["interpolation"] = "pchip"

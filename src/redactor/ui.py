@@ -83,6 +83,7 @@ class Editor(W.QWidget, Jobs):
         self.m = self.frame = None
         self.proxy = False
         self.device_name = None
+        self.decode_name = ""
         self.decoder = Decoder(self)
         self.decoder.ready.connect(self.decoded)
         self.playing = False
@@ -260,6 +261,10 @@ class Editor(W.QWidget, Jobs):
         self.slider.valueChanged.connect(self.seek)
         self.slider.sliderPressed.connect(self.stop)
         self.slider.sliderReleased.connect(self.refine)
+        self.scrub_timer = C.QTimer(self)
+        self.scrub_timer.setSingleShot(True)
+        self.scrub_timer.timeout.connect(self.scrub_latest)
+        self.scrub_frame = None
         self.slider.setTracking(True)
         layout.addWidget(self.slider)
         self.timeline = Timeline(self)
@@ -274,7 +279,8 @@ class Editor(W.QWidget, Jobs):
         self.accel = combo({"auto": "自动测速", True: "GPU 优先", False: "仅 CPU"})
         self.accel.currentIndexChanged.connect(self.backend_changed)
         self.accel.setToolTip(
-            "预览和追踪使用 OpenCL，完整扫描使用 DirectML，导出使用 H.264 硬件编码"
+            "原片定位支持 D3D11VA、CUDA、DXVA2 硬解。预览合成与追踪使用 OpenCL，"
+            "完整扫描使用 DirectML，导出使用 H.264 硬件编码。"
         )
         self.device_label = label("", "muted")
         bottom.addWidget(self.device_label)
@@ -367,7 +373,13 @@ class Editor(W.QWidget, Jobs):
         self.future.clear()
         self.decoder.shutdown()
         self.decoder.deleteLater()
+        self.scrub_timer.stop()
+        self.decode_name = ""
+        self.device_name = None
+        self.backend_changed(False)
         self.decoder = Decoder(self, cache)
+        self.decoder.media = m
+        self.decoder.decoding.connect(self.set_decoder)
         self.decoder.backend.connect(self.set_device)
         if self.accel.currentData():
             self.decoder.warm = self.accel.currentData()
@@ -735,10 +747,17 @@ class Editor(W.QWidget, Jobs):
             self.device_name = name
             self.backend_changed(False)
 
+    def set_decoder(self, name):
+        if self.sender() is self.decoder:
+            self.decode_name = name
+            self.backend_changed(False)
+
     def backend_changed(self, request=True):
         gpu = self.accel.currentData()
-        desc = (self.device_name or "CPU 回退") if gpu and self.device_name is not None else ""
-        self.device_label.setText(f"预览 · {desc}" if desc else "")
+        decode = (self.decode_name or "检测中") if gpu else "CPU"
+        paint = (self.device_name or "CPU") if gpu else "CPU"
+        self.device_label.setText(f"解码 · {decode}" if self.m else "")
+        self.device_label.setToolTip(f"原片解码 · {decode}\n预览合成 · {paint}")
         if request is not False and self.m:
             self.seek(self.slider.value())
 
@@ -752,6 +771,23 @@ class Editor(W.QWidget, Jobs):
                 self.panel.setEnabled(False)
             self.canvas.reset()
             self.timeline.update()
+            if self.slider.isSliderDown():
+                if not self.scrub_timer.isActive():
+                    self.scrub_frame = None
+                    self.scrub_latest()
+                return
+            self.scrub_timer.stop()
+            self.request_frame(n)
+
+    def scrub_latest(self):
+        n = self.slider.value()
+        if self.slider.isSliderDown() and self.scrub_frame != n:
+            self.scrub_frame = n
+            self.request_frame(n)
+            self.scrub_timer.start(16)
+
+    def request_frame(self, n):
+        if self.m:
             self.decoder.request(
                 self.m,
                 n,

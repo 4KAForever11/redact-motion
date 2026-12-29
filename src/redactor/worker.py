@@ -56,6 +56,23 @@ def run():
         args = job["args"]
         if op == "export":
             result = export(**args, progress=progress)
+        elif op == "decode":
+            from .decode import HardwareReader
+            from .media import pixels
+
+            m = args["m"]
+            reader = HardwareReader()
+            try:
+                backend = reader.select(m, True, stop.is_set)
+                result = {"backend": backend, "pts": []}
+                if backend:
+                    for n in args["positions"]:
+                        frame = next(reader.frames(m, n, stop.is_set))
+                        if pixels(frame).shape[:2] != (m["height"], m["width"]):
+                            raise ValueError("解码尺寸不符")
+                        result["pts"].append(frame.pts)
+            finally:
+                reader.close()
         elif op == "index":
             from .proxy import Proxies
 
