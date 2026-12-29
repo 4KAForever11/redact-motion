@@ -1,13 +1,13 @@
-# Redact Motion v1.1.0 · Windows x64 正式版
+# Redact Motion v1.2.0 · Windows x64 正式版
 
-下载 RedactMotion-1.1.0-win-x64.zip，完整解压后运行 RedactMotion.exe，保留同目录的 _internal。可用 .sha256 核对文件。程序未签名，扫描模型按需安装。
+下载 RedactMotion-1.2.0-win-x64.zip，完整解压后运行 RedactMotion.exe，保留同目录的 _internal。可用 .sha256 核对文件。程序未签名，扫描模型按需安装。
 
-- 拖动进度条时，独立线程从内存读取带遮挡的预览，不用等待上一次原片定位结束。松手后立即请求目标帧，迟到的缩略图不会覆盖原分辨率画面。
-- 来回跳转时优先缓存最近 3 个停留位置。4K 合成片在 3 个远端位置间重复跳转，第二轮原分辨率画面就绪时间从约 812–830 毫秒降至 11–12 毫秒。
-- 原片预览支持 D3D11VA、CUDA 和 DXVA2 硬件解码。默认按素材测速，也可选“GPU 优先”或“仅 CPU”。底栏显示解码器。设备异常时自动用 CPU 重试。
+- 4K 长视频首次远跳时，预览解码器可跳过目标前不参与后续预测的帧。接近目标后恢复正常解码，核对目标时间戳。
+- GPU 优先传回目标画面，显示后再缓存邻近帧，减少首次定位等待。
+- 拖动时间尺时，停留约 60 毫秒即开始预加载原片，原地松手会复用进行中的定位。
 
-本机 4K 演示片缓存覆盖全部帧，五次大幅拖动的快速预览用时 3.3–10.8 毫秒。GTX 750 实测 D3D11VA 可用，自动测速选择了更快的 CPU。首次远跳、长视频和不同设备的表现会有差异。请等到显示“原分辨率”再检查边缘。
+在含 B 帧的 10 分钟 4K H.264 测试片上，首次跳到三个未缓存位置，CPU 原分辨率预览从 1.15–1.22 秒降至 0.54–0.59 秒，GTX 750 的 D3D11VA 从 2.33–2.74 秒降至 0.65–0.68 秒。无 B 帧的演示片提升较小，建议保留自动测速。
 
-两种界面缩放下各通过 54 项测试。自动识别可能漏检，分享视频前请复核遮挡范围及音轨。
+两种界面缩放各通过 58 项测试。自动检测可能漏检，分享前请复核遮挡和音轨。
 
-[使用说明](https://github.com/4KAForever11/redact-motion/blob/v1.1.0/README.md) · [实测记录](https://github.com/4KAForever11/redact-motion/blob/v1.1.0/docs/TESTS.md)
+[使用说明](https://github.com/4KAForever11/redact-motion/blob/v1.2.0/README.md) · [实测记录](https://github.com/4KAForever11/redact-motion/blob/v1.2.0/docs/TESTS.md)

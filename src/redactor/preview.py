@@ -1,6 +1,6 @@
 import threading
 from bisect import bisect_left, bisect_right
-from collections import OrderedDict
+from collections import OrderedDict, deque
 import cv2 as cv
 import numpy as np
 from PySide6.QtCore import QThread, Signal
@@ -66,6 +66,7 @@ class Decoder(QThread):
         self.quick_task = None
         self.quick_thread = None
         self.finished_token = 0
+        self.scrub_target = None
         self.closed = False
         self.serial = 0
         self.cache = cache
@@ -73,6 +74,17 @@ class Decoder(QThread):
         self.media = None
 
     def request(self, m, n, tracks, revision, dragging, playing, gpu):
+        # A release at the same position can use the seek already in flight.
+        with self.condition:
+            if (
+                not dragging
+                and not playing
+                and self.scrub_target == (self.serial, n, revision, gpu)
+                and self.finished_token != self.serial
+            ):
+                self.scrub_target = None
+                self.condition.notify_all()
+                return
         # Resolve only the visible shapes before crossing the thread boundary.
         nearby = min(round(n / self.cache.stride), len(self.cache.entries) - 1) * self.cache.stride
         layers = {}
@@ -90,7 +102,8 @@ class Decoder(QThread):
             task = (self.serial, m, n, layers, revision, dragging, playing, gpu)
             cached = not playing and nearby >= 0 and self.cache.buffer is not None
             self.quick_task = task if cached else None
-            self.task = None if cached and dragging else task
+            self.task = task
+            self.scrub_target = (self.serial, n, revision, gpu) if cached and dragging else None
             if cached and self.quick_thread is None:
                 self.quick_thread = threading.Thread(target=self.quick_loop)
                 self.quick_thread.start()
@@ -115,7 +128,7 @@ class Decoder(QThread):
             except Exception:
                 with self.condition:
                     if dragging and token == self.serial:
-                        self.task = task
+                        self.scrub_target = None
                         self.condition.notify_all()
                 continue
             with self.condition:
@@ -197,11 +210,17 @@ class Decoder(QThread):
                     break
                 token, m, n, layers, revision, dragging, playing, gpu = self.task
                 self.task = None
+                if dragging and self.scrub_target:
+                    self.condition.wait_for(
+                        lambda: cancelled() or self.scrub_target is None, timeout=0.060
+                    )
+                    if cancelled():
+                        continue
             try:
                 configure(m, gpu)
                 if cancelled():
                     continue
-                if n in recent.frames and not (dragging or playing):
+                if n in recent.frames and not playing:
                     recent.visit(n)
                     deliver(n, pixels(recent.frames[n][0]), False)
                     continue
@@ -211,12 +230,15 @@ class Decoder(QThread):
                         deliver(*quick, True)
                         continue
                 # On sparse clips advance the decoder past late frames without RGB conversion.
+                history = deque(maxlen=4)
                 while True:
                     try:
                         if stream is None or not pos < n <= pos + 90:
-                            start = n if playing or dragging else recent.start(m, n)
+                            start = n if playing else recent.start(m, n)
+                            if reader.device:
+                                start = max(start, n - history.maxlen)
                             stream = (
-                                reader.frames(m, start, cancelled)
+                                reader.frames(m, start, cancelled, True)
                                 if reader.device
                                 else frames(m, start, cancelled=cancelled, raw=True)
                             )
@@ -224,13 +246,18 @@ class Decoder(QThread):
                         while pos < n:
                             source = next(stream)
                             pos += 1
+                            if reader.device:
+                                if pos < n:
+                                    if not playing and pos >= n - 4:
+                                        history.append((pos, source))
+                                    continue
+                                source = reader.download(source, m, n)
                             if not playing or pos == n:
-                                recent.remember(
-                                    pos, source, target=pos == n and not (playing or dragging)
-                                )
+                                recent.remember(pos, source, target=pos == n and not playing)
                         break
                     except Exception:
                         stream = None
+                        history.clear()
                         if cancelled() or not reader.device:
                             raise
                         reader.disable()
@@ -240,6 +267,16 @@ class Decoder(QThread):
                     deliver(n, small, True)
                     continue
                 deliver(n, pixels(source), False)
+                # Transfer neighboring GPU surfaces only after displaying the target.
+                while history and not cancelled():
+                    k, surface = history.pop()
+                    try:
+                        recent.remember(k, reader.download(surface, m, k))
+                    except Exception:
+                        break
+                    finally:
+                        del surface
+                history.clear()
             except Exception as e:
                 stream = None
                 with self.condition:

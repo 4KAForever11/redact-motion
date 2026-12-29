@@ -1,6 +1,6 @@
 [project]
 name = "redact-motion"
-version = "1.1.0"
+version = "1.2.0"
 requires-python = ">=3.11"
 dependencies = ["av","numpy","opencv-python-headless","scipy","PySide6-Essentials","onnx","onnxruntime-directml"]
 

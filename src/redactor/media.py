@@ -90,17 +90,67 @@ def pixels(f):
     return np.ascontiguousarray(np.rot90(f.to_ndarray(format="bgr24"), f.rotation // 90))
 
 
+def seek_decode(c, v, m, start, cancelled, *, reused=False):
+    """Skip non-reference pictures only during preview pre-roll."""
+    pts = m["pts"]
+    i = bisect_right(m["keys"], pts[start])
+    key = m["keys"][i - 1] if i else None
+    ctx = v.codec_context
+    fast = (
+        cancelled is not None
+        and ctx.name in ("h264", "hevc")
+        and ctx.has_b_frames
+        and start >= 24
+        and key is not None
+        and key <= pts[start - 24]
+    )
+    if reused or (start and key is not None):
+        c.seek(key if key is not None else pts[0], stream=v)
+    if not fast:
+        yield from c.decode(v)
+        return
+
+    # Packet order can differ from display order. Restore normal decoding
+    # before the requested window, and never skip again after crossing it.
+    previous = ctx.skip_frame
+
+    def preroll():
+        ctx.skip_frame = "NONREF"
+        skipping = True
+        for packet in c.demux(v):
+            if cancelled():
+                return
+            if skipping and (packet.pts is None or packet.pts >= pts[start - 4]):
+                ctx.skip_frame = previous
+                skipping = False
+            yield from packet.decode()
+
+    stream = preroll()
+    first = None
+    try:
+        first = next((f for f in stream if f.pts is not None and f.pts >= pts[start]), None)
+    except (av.FFmpegError, ValueError):
+        pass
+    finally:
+        ctx.skip_frame = previous
+    if cancelled():
+        return
+    if first is not None and first.pts == pts[start] and not first.is_corrupt:
+        yield first
+        yield from stream
+    else:
+        c.seek(key, stream=v)
+        yield from c.decode(v)
+
+
 def frames(m, start=0, end=None, *, gray=False, cancelled=None, raw=False):
     with av.open(m["path"]) as c:
         v = video(c)
         if gray or cancelled:
             v.thread_type = "AUTO"
         pts = m["pts"]
-        key = bisect_right(m["keys"], pts[start]) - 1
-        if start and key >= 0:
-            c.seek(m["keys"][key], stream=v)
         n = start
-        for f in c.decode(v):
+        for f in seek_decode(c, v, m, start, cancelled):
             if cancelled and cancelled():
                 return
             if f.pts < pts[start]:

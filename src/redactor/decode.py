@@ -1,12 +1,11 @@
 """Hardware decoding for precise seeks. One session per preview thread."""
 
-from bisect import bisect_right
 from time import perf_counter
 
 import av
 from av.codec.hwaccel import HWAccel, hwdevices_available
 
-from .media import video
+from .media import seek_decode, video
 
 
 class HardwareReader:
@@ -84,7 +83,7 @@ class HardwareReader:
         for i, f in enumerate(container.decode(v)):
             if stopped():
                 raise InterruptedError
-            if container is self.container and i >= count - 4:
+            if container is self.container and i == count - 1:
                 self.download(f, m, i)
             if i == 0 and count > 1:
                 start = perf_counter()
@@ -92,20 +91,18 @@ class HardwareReader:
                 return perf_counter() - start
         raise ValueError("解码测速提前结束")
 
-    def frames(self, m, start, cancelled):
+    def frames(self, m, start, cancelled, surfaces=False):
         v = video(self.container)
         pts = m["pts"]
-        i = bisect_right(m["keys"], pts[start])
-        self.container.seek(m["keys"][i - 1] if i else pts[0], stream=v)
         n = start
-        for f in self.container.decode(v):
+        for f in seek_decode(self.container, v, m, start, cancelled, reused=True):
             if cancelled():
                 return
             if f.pts is not None and f.pts < pts[start]:
                 continue
-            # Keep skipped GOP frames on the device. Only the seek history and
-            # displayed frames need host memory.
-            yield self.download(f, m, n)
+            if f.pts != pts[n] or f.is_corrupt:
+                raise ValueError("硬件解码帧与索引不符")
+            yield f if surfaces else self.download(f, m, n)
             n += 1
             if n == len(pts):
                 return

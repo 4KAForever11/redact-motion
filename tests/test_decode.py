@@ -116,3 +116,87 @@ def test_distant_targets_survive_intermediate_frames():
             history.remember(k, frame, target=k == n)
     assert {200, 600, 1100, 1099, 1098, 1097, 1096} <= history.frames.keys()
     assert history.size <= history.budget
+
+
+def test_drag_preload_reused_on_release(qtbot, tmp_path, monkeypatch):
+    w = Editor()
+    qtbot.addWidget(w)
+    w.accel.setCurrentIndex(w.accel.findData(False))
+    w.open(sample(tmp_path / "hold.mp4", count=80))
+    entered, resume = Event(), Event()
+    starts = []
+    original = preview.frames
+
+    def delayed(m, start, **kwargs):
+        starts.append(start)
+        entered.set()
+        resume.wait(5)
+        yield from original(m, start, **kwargs)
+
+    monkeypatch.setattr(preview, "frames", delayed)
+    w.slider.setSliderDown(True)
+    w.slider.setValue(68)
+    try:
+        qtbot.waitUntil(entered.is_set, timeout=2000)
+        serial = w.decoder.serial
+        w.slider.setSliderDown(False)
+        assert w.decoder.serial == serial
+    finally:
+        resume.set()
+    qtbot.waitUntil(lambda: w.n == 68 and not w.proxy)
+    assert len(starts) == 1 and w.frame[50, 68].max() < 25
+
+
+@pytest.mark.parametrize("gpu", [False, True])
+def test_long_gop_exact_seek_and_resume(tmp_path, gpu):
+    import av
+    import numpy as np
+    from redactor.media import frames
+
+    path = tmp_path / "bframes.mp4"
+    with av.open(str(path), "w") as out:
+        v = out.add_stream(
+            "libx264", rate=60, options={"x264-params": "keyint=90:scenecut=0:b-adapt=0"}
+        )
+        v.width, v.height = 320, 180
+        for n in range(180):
+            data = np.full((180, 320, 3), 200, np.uint8)
+            data[:, n : n + 5] = 0
+            out.mux(v.encode(av.VideoFrame.from_ndarray(data, format="bgr24")))
+        out.mux(v.encode(None))
+    m = index(path)
+    expected = [f.to_ndarray(format="yuv420p") for f in frames(m, raw=True)]
+    assert len(m["keys"]) == 2
+    reader = HardwareReader()
+    try:
+        if gpu and not reader.select(m, True, lambda: False):
+            pytest.skip("No hardware decoder for this clip")
+        for start in [157, 85, 90, 178, 40]:
+            stream = (
+                reader.frames(m, start, lambda: False)
+                if gpu
+                else frames(m, start, raw=True, cancelled=lambda: False)
+            )
+            for i in range(start, min(start + 10, len(expected))):
+                f = next(stream)
+                assert f.pts == m["pts"][i]
+                np.testing.assert_array_equal(f.to_ndarray(format="yuv420p"), expected[i])
+            stream.close()
+    finally:
+        reader.close()
+
+
+def test_cancel_skip_restores_decoder(tmp_path):
+    import av
+    from redactor.media import seek_decode
+
+    m = index(sample(tmp_path / "cancel.mp4", count=80))
+    with av.open(m["path"]) as c:
+        v = c.streams.video[0]
+        ctx = v.codec_context
+        previous = ctx.skip_frame
+        assert ctx.has_b_frames
+        assert not list(seek_decode(c, v, m, 60, lambda: True))
+        assert ctx.skip_frame == previous
+        f = next(seek_decode(c, v, m, 4, lambda: False, reused=True))
+        assert f.pts == m["pts"][0]
