@@ -7,10 +7,27 @@ from .detectors import Detector
 from .accelerate import device, faster_on_gpu
 
 
-def overlap(a, b):
-    area = lambda x: np.maximum(0, x).prod()
-    inter = area(np.minimum(a[1], b[1]) - np.maximum(a[0], b[0]))
-    return inter / max(1, area(a[1] - a[0]) + area(b[1] - b[0]) - inter)
+def association_cost(active, items, n, pts):
+    cost = np.empty((len(active), len(items)))
+    if not cost.size:
+        return cost
+    rects = np.asarray([rect for rect, _ in items], dtype=float)
+    edges = rects[:, 1] - rects[:, 0]
+    areas = np.maximum(edges, 0).prod(axis=1)
+    sizes = np.linalg.norm(edges, axis=1)
+    centers = rects.mean(axis=1)
+    # Vectorize over detections, keeping temporary arrays bounded to one row.
+    for i, t in enumerate(active):
+        prev, _ = prediction(t, n, pts)
+        edge = prev[1] - prev[0]
+        size = np.linalg.norm(edge)
+        span = np.minimum(rects[:, 1], prev[1]) - np.maximum(rects[:, 0], prev[0])
+        inter = np.maximum(span, 0).prod(axis=1)
+        iou = inter / np.maximum(1, areas + np.maximum(edge, 0).prod() - inter)
+        d = np.linalg.norm(centers - prev.mean(0), axis=1) / max(1, size)
+        diff = np.abs(size - sizes) / max(1, size)
+        cost[i] = 0.65 * (1 - iou) + 0.25 * np.minimum(1, d) + 0.1 * np.minimum(1, diff)
+    return cost
 
 
 def prediction(t, n, pts):
@@ -42,22 +59,15 @@ def matches(cost, items):
 
 def associate(active, items, n, kind, pts):
     results = []
-    cost = np.ones((len(active), len(items)))
-    for i, t in enumerate(active):
-        prev, _ = prediction(t, n, pts)
-        size = np.linalg.norm(prev[1] - prev[0])
-        for j, (rect, score) in enumerate(items):
-            d = np.linalg.norm(rect.mean(0) - prev.mean(0)) / max(1, size)
-            diff = abs(size - np.linalg.norm(rect[1] - rect[0])) / max(size, 1)
-            cost[i, j] = 0.65 * (1 - overlap(prev, rect)) + 0.25 * min(1, d) + 0.1 * min(1, diff)
+    cost = association_cost(active, items, n, pts)
     used = set()
     for i, j in matches(cost, items):
         t = active[i]
         rect, score = items[j]
         if (
             cost[i, j] > 0.52
-            or sum(cost[:, j] < 0.65) > 1
-            or sum(cost[i] < 0.65) > 1
+            or np.count_nonzero(cost[:, j] < 0.65) > 1
+            or np.count_nonzero(cost[i] < 0.65) > 1
             or score < 0.6
         ):
             t["review"][str(n)] = "交叉、低置信度或位置跳变"

@@ -72,6 +72,46 @@ def test_flow_with_offset():
         np.testing.assert_allclose(motion(a, b, p, "rect", gpu=enabled), p + [8, -3], atol=0.35)
 
 
+def test_reverse_step_reuses_exact_frames(qtbot, tmp_path, monkeypatch):
+    from redactor import preview
+
+    w = Editor()
+    qtbot.addWidget(w)
+    w.ask = lambda _: True
+    w.open(sample(tmp_path / "reverse.mp4", count=48))
+    w.add([[70, 15], [110, 85]])
+    opens = []
+    decode = preview.frames
+
+    def counted(m, start, **kwargs):
+        opens.append(start)
+        return decode(m, start, **kwargs)
+
+    monkeypatch.setattr(preview, "frames", counted)
+    for n in [39, 38, 37, 36, 37, 40]:
+        w.slider.setValue(n)
+        qtbot.waitUntil(lambda: w.n == n and not w.proxy)
+        assert w.frame[50, n].max() < 25
+        assert w.canvas.pic.pixmap().toImage().pixelColor(90, 50).red() == 0
+    assert len(opens) == 1
+
+
+def test_seek_history_limits():
+    import av
+    from redactor.preview import SeekHistory
+
+    history = SeekHistory()
+    f = av.VideoFrame(320, 180, "yuv420p")
+    size = sum(p.buffer_size for p in f.planes)
+    history.budget = 2 * size
+    for i in [0, 1, 1, 2]:
+        history.remember(i, f)
+    assert history.size == history.budget and list(history.frames) == [1, 2]
+    m = dict(width=320, height=180, pts=[0, 2, 6, 7, 8], keys=[0, 7])
+    assert history.start(m, 3) == 3
+    assert history.start(m, 4) == 3
+
+
 def test_bounded_cache(tmp_path, monkeypatch):
     from redactor.proxy import Proxies
     from redactor.media import index

@@ -1,6 +1,7 @@
 import hashlib
 import os
 import tempfile
+from bisect import bisect_right
 from time import perf_counter
 from fractions import Fraction
 from pathlib import Path
@@ -95,9 +96,9 @@ def frames(m, start=0, end=None, *, gray=False, cancelled=None, raw=False):
         if gray or cancelled:
             v.thread_type = "AUTO"
         pts = m["pts"]
-        key = max((k for k in m["keys"] if k <= pts[start]), default=None)
-        if start and key is not None:
-            c.seek(key, stream=v)
+        key = bisect_right(m["keys"], pts[start]) - 1
+        if start and key >= 0:
+            c.seek(m["keys"][key], stream=v)
         n = start
         for f in c.decode(v):
             if cancelled and cancelled():
@@ -132,6 +133,7 @@ def verify(path, m, audio, progress):
     tb = Fraction(*m["timeBase"])
     with av.open(str(path)) as c:
         v = c.streams.video[0]
+        v.thread_type = "AUTO"
         if len(c.streams) != 1 + int(audio) or len(c.streams.audio) != int(audio):
             raise ValueError("输出流清单异常")
         count = 0
@@ -211,6 +213,8 @@ def benchmark(m, encoder):
 
 def export(m, tracks, target, audio=0, progress=lambda *a: None, gpu=False):
     protect(target, m["path"])
+    source = Path(m["path"])
+    initial = source.stat()
     if digest(m["path"]) != m["fingerprint"]:
         raise ValueError("源视频已改变")
     if not any(t["enabled"] for t in tracks):
@@ -233,7 +237,14 @@ def export(m, tracks, target, audio=0, progress=lambda *a: None, gpu=False):
             except InterruptedError:
                 raise
             except (av.FFmpegError, ValueError, KeyError):
-                if digest(m["path"]) != m["fingerprint"]:
+                # Avoid rehashing a large video for every unavailable encoder.
+                # Full SHA-256 checks still guard entry and final publication.
+                now = source.stat()
+                if (now.st_size, now.st_mtime_ns, now.st_ino) != (
+                    initial.st_size,
+                    initial.st_mtime_ns,
+                    initial.st_ino,
+                ) and digest(source) != m["fingerprint"]:
                     raise ValueError("导出期间原片已改变")
     return encode_file(m, tracks, target, audio, progress, "libx264", cpu_label)
 

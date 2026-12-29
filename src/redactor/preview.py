@@ -1,4 +1,5 @@
 import threading
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 import cv2 as cv
 import numpy as np
@@ -7,6 +8,34 @@ from .accelerate import device, preview_gpu
 from .media import frames, pixels
 from .proxy import small_image
 from .core import render, geometry
+
+
+class SeekHistory:
+    """Retain decoded YUV frames near a seek without converting skipped frames to RGB."""
+
+    budget = 96 << 20
+
+    def __init__(self):
+        self.frames = OrderedDict()
+        self.size = 0
+
+    def remember(self, n, frame):
+        size = sum(p.buffer_size for p in frame.planes)
+        if size > self.budget:
+            return
+        if n in self.frames:
+            self.size -= self.frames.pop(n)[1]
+        self.frames[n] = (frame, size)
+        self.size += size
+        while len(self.frames) > 32 or self.size > self.budget:
+            self.size -= self.frames.popitem(last=False)[1][1]
+
+    def start(self, m, n):
+        # Stay in the target GOP so retaining earlier frames never adds a seek.
+        i = bisect_right(m["keys"], m["pts"][n])
+        key = bisect_left(m["pts"], m["keys"][i - 1]) if i else 0
+        capacity = min(32, self.budget // (m["width"] * m["height"] * 3 // 2))
+        return max(key, n - max(0, capacity - 1))
 
 
 class Decoder(QThread):
@@ -54,7 +83,7 @@ class Decoder(QThread):
     def run(self):
         stream = None
         pos = -1
-        recent = OrderedDict()
+        recent = SeekHistory()
         name = device() if self.warm else None
         auto = preview_gpu() if self.warm == "auto" and name else None
         backend = None
@@ -99,9 +128,9 @@ class Decoder(QThread):
                 token, m, n, layers, revision, dragging, playing, gpu = self.task
                 self.task = None
             try:
-                if n in recent:
-                    recent.move_to_end(n)
-                    deliver(n, recent[n], False)
+                if n in recent.frames and not (dragging or playing):
+                    recent.frames.move_to_end(n)
+                    deliver(n, pixels(recent.frames[n][0]), False)
                     continue
                 quick = (
                     None if playing and self.cache.stride > 1 else self.cache.read(n, m["rotation"])
@@ -110,25 +139,25 @@ class Decoder(QThread):
                     deliver(*quick, True)
                     if dragging or playing:
                         continue
-                    with self.condition:
-                        if self.condition.wait_for(cancelled, timeout=0.085):
-                            continue
+                    if stream is None or n != pos + 1:
+                        with self.condition:
+                            if self.condition.wait_for(cancelled, timeout=0.085):
+                                continue
                 # On sparse clips advance the decoder past late frames without RGB conversion.
                 if stream is None or not pos < n <= pos + 90:
-                    stream = frames(m, n, cancelled=cancelled, raw=True)
-                    pos = n - 1
+                    start = n if playing or dragging else recent.start(m, n)
+                    stream = frames(m, start, cancelled=cancelled, raw=True)
+                    pos = start - 1
                 while pos < n:
                     source = next(stream)
                     pos += 1
+                    if not playing or pos == n:
+                        recent.remember(pos, source)
                 if playing:
                     small = np.ascontiguousarray(np.rot90(small_image(source), m["rotation"] // 90))
                     deliver(n, small, True)
                     continue
-                frame = pixels(source)
-                recent[n] = frame
-                while len(recent) > max(1, min(32, (96 << 20) // frame.nbytes)):
-                    recent.popitem(last=False)
-                deliver(n, frame, False)
+                deliver(n, pixels(source), False)
             except Exception as e:
                 stream = None
                 if not cancelled():

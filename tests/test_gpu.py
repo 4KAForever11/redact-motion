@@ -89,3 +89,38 @@ def test_scan_fallback_same_frame(tmp_path, monkeypatch):
     monkeypatch.setattr(scan, "Detector", FailingDevice)
     tracks = scan.analyze(m, "plate", lambda *_: None, {}, gpu=True)
     assert len(tracks) == 1 and set(tracks[0]["keys"]) == {"0", "1", "2", "3"}
+
+
+def test_encoder_retries_keep_both_fingerprint_checks(tmp_path, monkeypatch):
+    src = sample(tmp_path / "retry.mp4")
+    m = media.index(src)
+    t = track("custom", "rect", [[30, 30], [70, 70]], 0, 12)
+    dest = tmp_path / "out.mp4"
+    checks = []
+    attempts = []
+    digest = media.digest
+
+    def counted(path):
+        checks.append(path)
+        return digest(path)
+
+    def unavailable(m, encoder):
+        attempts.append(encoder)
+        raise ValueError("unsupported")
+
+    monkeypatch.setattr(media, "digest", counted)
+    monkeypatch.setattr(media, "benchmark", unavailable)
+    monkeypatch.setattr(media, "HARDWARE", ["h264_nvenc", "h264_qsv"])
+    monkeypatch.setattr(av, "codecs_available", set(media.HARDWARE))
+    media.export(m, [t], dest, gpu="auto")
+    assert attempts == list(media.HARDWARE) and len(checks) == 2
+    before = digest(dest)
+
+    def change(stage, *_):
+        if stage == "完成":
+            with src.open("ab") as f:
+                f.write(b"changed")
+
+    with pytest.raises(ValueError, match="原片已改变"):
+        media.export(m, [t], dest, gpu="auto", progress=change)
+    assert digest(dest) == before
