@@ -54,6 +54,7 @@ with tempfile.TemporaryDirectory() as d:
     assert cache.read(5, 0)[1][50, 5].max() < 25
     cache.close()
     positions = [10, 2, 11, 0]
+    assert run("seekcache", m=m, positions=positions) == len(m["pts"])
     decoded = run("decode", m=m, positions=positions)
     print("Hardware decoder:", decoded["backend"])
     if os.environ.get("REDACT_REQUIRE_GPU"):

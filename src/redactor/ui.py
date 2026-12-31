@@ -9,6 +9,7 @@ from .canvas import Canvas, Timeline, SeekBar, icon
 from .media import frames, index
 from .jobs import Jobs
 from .preview import Decoder
+from .seekcache import SeekCache
 from .review import Review, pending
 from .detectors import required, weights
 from . import storage
@@ -109,6 +110,10 @@ class Editor(W.QWidget, Jobs):
         button(header, "", self.undo, "undo-2", "撤销")
         button(header, "", self.redo, "redo-2", "重做")
         header.addStretch()
+        self.cache_button = button(
+            header, "无损缓存", self.toggle_cache, "film", "为原分辨率跳转生成临时缓存"
+        )
+        self.cache_button.setEnabled(False)
         button(header, "复核", self.review, "list-checks")
         button(header, "导出 MP4", self.save, "download", primary=True)
         rule(layout)
@@ -343,6 +348,33 @@ class Editor(W.QWidget, Jobs):
             except Exception as e:
                 self.warn(e)
 
+    def toggle_cache(self):
+        if not self.m:
+            return
+        if self.decoder.lossless:
+            cache = self.decoder.lossless
+            self.decoder.lossless = None
+            cache.close()
+            self.cache_button.setText("无损缓存")
+            self.cache_button.setToolTip("为原分辨率跳转生成临时缓存")
+            return
+        if not self.ask(
+            "生成无损跳转缓存？\n\n未打码画面将临时写入系统临时盘，未加密。"
+            "4K 长片可能占用数十 GiB。剩余空间低于 4 GiB 时停止生成。"
+            "再次点击、切换视频或退出时删除。"
+        ):
+            return
+        cache = self.decoder.lossless = SeekCache(self.m)
+        self.cache_button.setText("缓存 0%")
+        self.cache_button.setToolTip("点击停止并删除缓存")
+        cache.progress.connect(self.cache_progress)
+        cache.start()
+
+    def cache_progress(self, text):
+        if self.sender() is self.decoder.lossless:
+            self.cache_button.setText("缓存 " + text.split(" · ")[0])
+            self.cache_button.setToolTip(text + "\n点击停止并删除缓存")
+
     def open(self, path, background=False):
         data = None
         if Path(path).suffix.lower() == ".json":
@@ -379,6 +411,11 @@ class Editor(W.QWidget, Jobs):
         self.backend_changed(False)
         self.decoder = Decoder(self, cache)
         self.decoder.media = m
+        self.cache_button.setEnabled(not m["rotation"])
+        self.cache_button.setText("无损缓存")
+        self.cache_button.setToolTip(
+            "旋转素材暂不支持" if m["rotation"] else "为原分辨率跳转生成临时缓存"
+        )
         self.decoder.decoding.connect(self.set_decoder)
         self.decoder.backend.connect(self.set_device)
         if self.accel.currentData():
@@ -903,12 +940,27 @@ class Editor(W.QWidget, Jobs):
             and self.m
             and isinstance(obj, W.QWidget)
             and obj.window() is self
-            and not e.modifiers()
             and not isinstance(obj, (W.QLineEdit, W.QAbstractSpinBox))
             and not W.QApplication.activePopupWidget()
             and not W.QApplication.activeModalWidget()
         ):
-            if e.key() in (C.Qt.Key_Left, C.Qt.Key_Right):
+            if e.modifiers() == C.Qt.AltModifier and e.key() in (
+                C.Qt.Key_Left,
+                C.Qt.Key_Right,
+                C.Qt.Key_Up,
+                C.Qt.Key_Down,
+            ):
+                t = self.current
+                if t and not (
+                    t["locked"] or t["hidden"] or self.playing or self.slider.isSliderDown()
+                ):
+                    p = geometry(t, self.n, self.m["pts"])
+                    if p is not None:
+                        dx = int(e.key() == C.Qt.Key_Right) - int(e.key() == C.Qt.Key_Left)
+                        dy = int(e.key() == C.Qt.Key_Down) - int(e.key() == C.Qt.Key_Up)
+                        self.key((p + [dx, dy]).tolist())
+                return True
+            if not e.modifiers() and e.key() in (C.Qt.Key_Left, C.Qt.Key_Right):
                 self.step(1 if e.key() == C.Qt.Key_Right else -1)
                 return True
         return super().eventFilter(obj, e)

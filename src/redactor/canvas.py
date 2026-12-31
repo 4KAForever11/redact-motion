@@ -5,6 +5,18 @@ from PySide6 import QtWidgets as W, QtCore as C, QtGui as G
 from .core import box, geometry
 
 
+def handles(xy, shape):
+    return box(xy) if shape in ("rect", "ellipse") else xy
+
+
+def contains(xy, shape, point):
+    if shape == "ellipse":
+        radius = np.maximum(np.ptp(xy, axis=0) / 2, 1e-6)
+        return np.linalg.norm((point - xy.mean(axis=0)) / radius) <= 1
+    polygon = G.QPolygonF([C.QPointF(*p) for p in handles(xy, shape)])
+    return polygon.containsPoint(C.QPointF(*point), C.Qt.OddEvenFill)
+
+
 @lru_cache(64)
 def icon(name, color="#dde3e8"):
     data = (Path(__file__).parent / "icons" / (name + ".svg")).read_bytes()
@@ -72,7 +84,7 @@ class Canvas(W.QGraphicsView):
         p.setRenderHint(G.QPainter.Antialiasing)
 
         def outline(xy, shape, active):
-            pts = G.QPolygonF([C.QPointF(*a) for a in xy])
+            pts = G.QPolygonF([C.QPointF(*a) for a in handles(np.asarray(xy), shape)])
             c = G.QColor("#57eed1" if active else "#abb7c4")
             p.setPen(G.QPen(c, 1.5 * s / 4, C.Qt.DashLine))
             p.setBrush(C.Qt.NoBrush)
@@ -99,7 +111,7 @@ class Canvas(W.QGraphicsView):
             outline(self.poly, "polygon", True)
 
     def point(self, e):
-        p = self.mapToScene(e.position().toPoint())
+        p = self.viewportTransform().inverted()[0].map(e.position())
         return np.array([p.x(), p.y()])
 
     def mousePressEvent(self, e):
@@ -122,9 +134,12 @@ class Canvas(W.QGraphicsView):
                 p = geometry(t, ed.n, ed.m["pts"])
                 if p is None or t["hidden"] or t["locked"]:
                     continue
-                dist = np.linalg.norm(p - self.start, axis=1) * self.transform().m11()
+                dist = (
+                    np.linalg.norm(handles(p, t["shape"]) - self.start, axis=1)
+                    * self.transform().m11()
+                )
                 hit = dist.min() < 10
-                if hit or ((self.start >= p.min(0)) & (self.start <= p.max(0))).all():
+                if hit or contains(p, t["shape"], self.start):
                     ed.select(i)
                     self.drag = (p, int(dist.argmin()) if hit else None)
                     return
@@ -150,11 +165,16 @@ class Canvas(W.QGraphicsView):
                 q = box(q)
         else:
             q = p.copy()
+            shape = self.editor.current["shape"]
             if k is None:
                 q += current - self.start
+            elif shape in ("rect", "ellipse"):
+                # Keep each axis attached to its original endpoint for interpolation.
+                corner = box(p)[k]
+                axes = np.arange(2)
+                q[np.abs(p - corner).argmin(axis=0), axes] += current - self.start
             else:
-                q[k] = current
-            shape = self.editor.current["shape"]
+                q[k] += current - self.start
         self.draft = (q, shape)
         self.viewport().update()
 

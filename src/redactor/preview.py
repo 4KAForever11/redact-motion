@@ -1,6 +1,7 @@
 import threading
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict, deque
+import av
 import cv2 as cv
 import numpy as np
 from PySide6.QtCore import QThread, Signal
@@ -72,6 +73,7 @@ class Decoder(QThread):
         self.cache = cache
         self.warm = False
         self.media = None
+        self.lossless = None
 
     def request(self, m, n, tracks, revision, dragging, playing, gpu):
         # A release at the same position can use the seek already in flight.
@@ -143,6 +145,8 @@ class Decoder(QThread):
         self.wait()
         if self.quick_thread:
             self.quick_thread.join()
+        if self.lossless:
+            self.lossless.close()
         if self.cache:
             self.cache.close()
 
@@ -150,6 +154,7 @@ class Decoder(QThread):
         stream = None
         pos = -1
         recent = SeekHistory()
+        history = deque(maxlen=4)
         reader = HardwareReader()
         mode = None
 
@@ -158,6 +163,7 @@ class Decoder(QThread):
             if mode == gpu:
                 return
             stream = None
+            history.clear()
             mode = gpu
             hw = reader.select(m, gpu, lambda: self.closed)
             desc = "CPU 回退" if gpu and reader.auto is not False else "CPU"
@@ -174,6 +180,17 @@ class Decoder(QThread):
 
         def cancelled():
             return token != self.serial
+
+        def stop_decode():
+            if not cancelled():
+                return False
+            # Keep the reference chain while the slider is moving forward
+            # inside the same GOP. Never deliver the superseded target.
+            task = self.task
+            if self.closed or not task or task[7] != gpu or task[2] <= n:
+                return True
+            next_key = bisect_right(m["keys"], m["pts"][n])
+            return next_key < len(m["keys"]) and m["keys"][next_key] <= m["pts"][task[2]]
 
         def deliver(k, frame, proxy):
             nonlocal name, auto, backend
@@ -224,28 +241,56 @@ class Decoder(QThread):
                     recent.visit(n)
                     deliver(n, pixels(recent.frames[n][0]), False)
                     continue
+                if not playing:
+                    # Keep the few preceding surfaces on the device. Only transfer
+                    # one if the user actually steps back to it.
+                    surface = next((f for k, f in history if k == n), None)
+                    exact = None
+                    if surface is not None:
+                        try:
+                            exact = reader.download(surface, m, n)
+                        except Exception:
+                            history.clear()
+                        finally:
+                            del surface
+                    cache = self.lossless
+                    if exact is None and cache and not (stream and pos + 1 == n):
+                        try:
+                            exact = cache.read(n, cancelled)
+                        except (ValueError, OSError, av.FFmpegError):
+                            pass
+                    if cancelled():
+                        continue
+                    if exact is not None:
+                        recent.remember(n, exact, target=True)
+                        deliver(n, pixels(exact), False)
+                        continue
                 if playing and self.cache.stride == 1:
                     quick = self.cache.read(n, m["rotation"])
                     if quick:
                         deliver(*quick, True)
                         continue
                 # On sparse clips advance the decoder past late frames without RGB conversion.
-                history = deque(maxlen=4)
+                history.clear()
                 while True:
                     try:
-                        if stream is None or not pos < n <= pos + 90:
+                        i = bisect_right(m["keys"], m["pts"][n])
+                        same_gop = i == 0 or pos >= 0 and m["keys"][i - 1] <= m["pts"][pos]
+                        if stream is None or not (pos + 1 == n or (pos < n and same_gop)):
                             start = n if playing else recent.start(m, n)
                             if reader.device:
                                 start = max(start, n - history.maxlen)
                             stream = (
-                                reader.frames(m, start, cancelled, True)
+                                reader.frames(m, start, stop_decode, True)
                                 if reader.device
-                                else frames(m, start, cancelled=cancelled, raw=True)
+                                else frames(m, start, cancelled=stop_decode, raw=True)
                             )
                             pos = start - 1
                         while pos < n:
                             source = next(stream)
                             pos += 1
+                            if cancelled():
+                                break
                             if reader.device:
                                 if pos < n:
                                     if not playing and pos >= n - 4:
@@ -262,21 +307,13 @@ class Decoder(QThread):
                             raise
                         reader.disable()
                         self.decoding.emit("CPU 回退")
+                if cancelled():
+                    continue
                 if playing:
                     small = np.ascontiguousarray(np.rot90(small_image(source), m["rotation"] // 90))
                     deliver(n, small, True)
                     continue
                 deliver(n, pixels(source), False)
-                # Transfer neighboring GPU surfaces only after displaying the target.
-                while history and not cancelled():
-                    k, surface = history.pop()
-                    try:
-                        recent.remember(k, reader.download(surface, m, k))
-                    except Exception:
-                        break
-                    finally:
-                        del surface
-                history.clear()
             except Exception as e:
                 stream = None
                 with self.condition:

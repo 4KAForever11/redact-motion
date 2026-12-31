@@ -5,9 +5,11 @@ from redactor.core import track, render
 from redactor.media import digest, index, export, frames
 
 
-def sample(path, count=12, rate=60, audio=True):
+def sample(path, count=12, rate=60, audio=True, options=None):
     with av.open(str(path), "w") as out:
         v = out.add_stream("libx264", rate=rate)
+        if options:
+            v.options = options
         v.width, v.height = 160, 96
         if audio:
             a = out.add_stream("aac", rate=48000)

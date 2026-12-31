@@ -56,6 +56,23 @@ def run():
         args = job["args"]
         if op == "export":
             result = export(**args, progress=progress)
+        elif op == "seekcache":
+            from .seekcache import SeekCache
+            from .media import frames
+            import numpy as np
+
+            m = args["m"]
+            cache = SeekCache(m)
+            try:
+                cache.build()
+                for n in args["positions"]:
+                    cached = cache.read(n, stop.is_set)
+                    raw = next(frames(m, n, raw=True))
+                    if not np.array_equal(cached.to_ndarray(), raw.to_ndarray()):
+                        raise ValueError("无损缓存与原片不符")
+                result = len(cache.entries)
+            finally:
+                cache.close()
         elif op == "decode":
             from .decode import HardwareReader
             from .media import pixels
